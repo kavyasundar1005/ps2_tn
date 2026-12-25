@@ -1,0 +1,46 @@
+services:
+  egress-proxy:
+    image: python:3.11-slim
+    working_dir: /proxy
+    command: python proxy.py
+    volumes:
+      - ./egress-proxy:/proxy:ro
+    networks:
+      - inspector_net
+      - egress_net
+    cap_drop:
+      - ALL
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+  inspector-worker:
+    build:
+      context: ./inspector
+    environment:
+      - HTTP_PROXY=http://egress-proxy:8888
+      - HTTPS_PROXY=http://egress-proxy:8888
+      - EGRESS_PROXY_ENFORCED=true
+    depends_on:
+      - egress-proxy
+    networks:
+      - inspector_net
+      - app_net
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 1.0
+
+networks:
+  inspector_net:
+    internal: true
+  egress_net:
+    driver: bridge
+  app_net:
+    driver: bridge

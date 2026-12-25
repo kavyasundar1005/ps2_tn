@@ -1,0 +1,196 @@
+import base64
+import csv
+import io
+from pathlib import Path
+from types import SimpleNamespace
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.auth import hash_password
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.migrations import run_safe_migrations
+from app.main import app
+from app.models.models import Complaint, MonitoringRecord, Role, User
+from app.services.domain_intel import enrich_domain_intelligence
+from app.services.inspector import inspect_website_for_complaint
+from app.services.monitoring import run_monitoring_check
+
+PNG_1X1_B64 = base64.b64encode(
+    base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
+).decode("ascii")
+
+
+def test_complete_end_to_end_investigation_workflow(tmp_path: Path):
+    db_file = tmp_path / "e2e.db"
+    for d, attr in [
+        ("uploads", "UPLOAD_STORAGE_DIR"),
+        ("evidence", "EVIDENCE_STORAGE_DIR"),
+        ("reports", "REPORTS_STORAGE_DIR"),
+        ("notices", "NOTICES_STORAGE_DIR"),
+    ]:
+        p = tmp_path / d
+        p.mkdir(parents=True, exist_ok=True)
+        setattr(settings, attr, str(p))
+    settings.INSPECTOR_WORKER_URL = ""
+
+    engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    run_safe_migrations(engine)
+
+    db = TestingSession()
+    r_off = Role(name="officer", description="Officer")
+    db.add(r_off)
+    db.flush()
+    db.add(
+        User(
+            email="e2e@test.local",
+            password_hash=hash_password("pass123"),
+            full_name="Insp. E2E",
+            role_id=r_off.id,
+        )
+    )
+    db.commit()
+    db.close()
+
+    def override_get_db():
+        s = TestingSession()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+
+    # Login
+    tok = client.post("/api/v1/auth/login", json={"email": "e2e@test.local", "password": "pass123"}).json()["access_token"]
+    hdrs = {"Authorization": f"Bearer {tok}"}
+
+    # 1. Upload complaint -> 2. Extract indicators -> 3. Correlate complaints
+    csv_data = (
+        "Ack_Number,District,Amount_INR,Complaint_Details\n"
+        'NCRP-E2E-01,Chennai,75000,"Fake govt portal https://parivahan-e2e-safe.in/pay requested UPI e2e@ybl"\n'
+        'NCRP-E2E-02,Madurai,25000,"Also paid UPI e2e@ybl on https://parivahan-e2e-safe.in/home"\n'
+    ).encode("utf-8")
+    up = client.post("/api/v1/uploads", headers=hdrs, files={"file": ("e2e.csv", csv_data, "text/csv")})
+    assert up.status_code == 201 and up.json()["imported_count"] == 2
+
+    complaints = client.get("/api/v1/complaints", headers=hdrs).json()
+    c1 = next(c for c in complaints if c["ncrp_ack_no"] == "NCRP-E2E-01")
+    assert c1["indicator_count"] >= 3
+    assert c1["correlation_count"] >= 1
+
+    # 4. Inspect website (safe fixture) & 5. Enrich domain (safe fixture)
+    db = TestingSession()
+    cmp1 = db.get(Complaint, c1["id"])
+    insp = inspect_website_for_complaint(
+        db=db,
+        complaint=cmp1,
+        url="https://parivahan-e2e-safe.in/pay",
+        actor_name="Insp. E2E",
+        dns_resolver=lambda _h: ["93.184.216.34"],
+        worker_runner=lambda _u, _ips: {
+            "final_url": "https://parivahan-e2e-safe.in/verify",
+            "http_status": 200,
+            "page_title": "e-Challan Pay",
+            "visible_text": "Urgent KYC update: vehicle RC will be suspended.",
+            "login_fields": ["otp"],
+            "screenshot_base64": PNG_1X1_B64,
+        },
+    )
+    assert insp.inspection_status == "successfully_inspected"
+
+    di = enrich_domain_intelligence(
+        db=db,
+        domain_name="parivahan-e2e-safe.in",
+        actor_name="Insp. E2E",
+        dns_fn=lambda _d: {"A": ["198.51.100.55"], "AAAA": [], "MX": [], "NS": ["ns1.e2e.net"], "CNAME": []},
+        ssl_fn=lambda _d: {"https_available": True, "ssl_issuer": "Test CA", "ssl_fingerprint_sha256": "ee" * 32, "ssl_error": None},
+        rdap_fn=lambda _d: {"registrar": "TestReg", "domain_age_days": 3},
+        ip_asn_fn=lambda _ip: {"hosting_provider": "TestHost", "asn": "AS64512"},
+    )
+    assert di.retrieval_status == "success"
+    db.close()
+
+    # 6. Record manual verified transaction -> 7. Run orchestrator -> 8. Risk assessment
+    tx_res = client.post(
+        f"/api/v1/complaints/{c1['id']}/transactions",
+        headers=hdrs,
+        json={
+            "payment_method": "upi",
+            "payment_gateway": "PhonePe Consumer",
+            "identifier_value": "e2e@ybl",
+            "amount_inr": 75000,
+            "transaction_ref": "UTR99887766",
+            "is_anonymous_transfer": False,
+            "is_suspicious_payment": True,
+        },
+    )
+    assert tx_res.status_code == 201
+
+    orch = client.post(f"/api/v1/complaints/{c1['id']}/orchestrate", headers=hdrs)
+    assert orch.status_code == 201
+    assert orch.json()["risk_assessment"]["overall_score"] > 0
+
+    # 9. Officer verification -> 10. Generate notice draft -> 11. Approve notice
+    ver = client.post(
+        f"/api/v1/complaints/{c1['id']}/verify",
+        headers=hdrs,
+        json={
+            "action_type": "accept_ai",
+            "decision": "confirmed_fraud",
+            "final_category": "fake_government",
+            "recommended_action": "Issue Section 79(3)(b) takedown notice",
+            "remarks": "E2E verified",
+        },
+    )
+    assert ver.status_code == 201
+
+    nd = client.post(
+        f"/api/v1/complaints/{c1['id']}/notices/draft",
+        headers=hdrs,
+        json={"recipient_type": "domain_registrar", "recipient_name": "NIXI", "target_indicators": ["parivahan-e2e-safe.in"]},
+    )
+    assert nd.status_code == 201
+    app_n = client.post(f"/api/v1/notices/{nd.json()['id']}/approve", headers=hdrs)
+    assert app_n.status_code == 200 and app_n.json()["status"] == "officer_approved"
+
+    # 12. Generate 24-field report
+    rep = client.post(
+        "/api/v1/reports",
+        headers=hdrs,
+        json={"complaint_ids": [c1["id"]], "report_format": "csv"},
+    )
+    assert rep.status_code == 201
+    csv_dl = client.get(f"/api/v1/reports/{rep.json()['id']}/download", headers=hdrs)
+    rows = list(csv.DictReader(io.StringIO(csv_dl.content.decode("utf-8"))))
+    assert rows[0]["Payment Gateway"] == "PhonePe Consumer"
+    assert rows[0]["Suspicious Payment"] == "Yes"
+    assert rows[0]["Fraud Type"] == "Verified: fake_government"
+
+    # 13. Enable monitoring -> 14. Detect change -> 15. Generate alert -> 16. Acknowledge alert
+    mon = client.post(
+        "/api/v1/monitoring",
+        headers=hdrs,
+        json={"complaint_id": c1["id"], "domain_name": "parivahan-e2e-safe.in", "frequency_hours": 12},
+    )
+    assert mon.status_code == 201
+    db = TestingSession()
+    rec = db.get(MonitoringRecord, mon.json()["id"])
+    ip_box = {"ip": "198.51.100.55"}
+    fake_di = lambda _db, _d, _a: SimpleNamespace(hosting_ip=ip_box["ip"], asn="AS64512", ssl_fingerprint_sha256="ee" * 32, ssl_error=None, registrar="TestReg")
+    fake_bl = lambda _db, _d, _a, _c: []
+    run_monitoring_check(db, rec, "Insp. E2E", fake_di, fake_bl, None)
+    ip_box["ip"] = "203.0.113.77"
+    _, alerts = run_monitoring_check(db, rec, "Insp. E2E", fake_di, fake_bl, None)
+    assert len(alerts) == 1
+    al_id = alerts[0].id
+    db.close()
+
+    ack = client.post(f"/api/v1/monitoring/alerts/{al_id}/acknowledge", headers=hdrs)
+    assert ack.status_code == 200 and ack.json()["status"] == "acknowledged"
+
+    engine.dispose()
+    app.dependency_overrides.clear()
