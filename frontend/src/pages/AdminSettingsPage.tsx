@@ -473,8 +473,8 @@ export const AdminSettingsPage: React.FC = () => {
             <thead>
               <tr className="border-b border-[#e5dec9] bg-[#f5efe6]/60 text-[#5c6370]">
                 <th className="py-2 px-3 font-medium">Time</th>
-                <th className="py-2 px-3 font-medium">Actor</th>
-                <th className="py-2 px-3 font-medium">Action</th>
+                <th className="py-2 px-3 font-semibold">User</th>
+                <th className="py-2 px-3 font-semibold">Activity</th>
                 <th className="py-2 px-3 font-medium">Target</th>
               </tr>
             </thead>

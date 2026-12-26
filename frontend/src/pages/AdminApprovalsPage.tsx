@@ -143,7 +143,7 @@ export const AdminApprovalsPage: React.FC = () => {
                 : 'bg-white border-[#e5dec9] text-[#111827]'
             }`}
           >
-            Waiting for you
+            Waiting for Approval
           </button>
           <button
             type="button"
@@ -174,7 +174,7 @@ export const AdminApprovalsPage: React.FC = () => {
         {/* Left Queue */}
         <div className="lg:col-span-4 bg-[#fcfaf5] border border-[#e5dec9] rounded-md overflow-hidden self-start">
           <div className="px-4 py-3 border-b border-[#e5dec9] text-xs font-semibold uppercase tracking-wider text-[#5c6370]">
-            Waiting for you ({waitingCases.length})
+            Waiting for Approval ({waitingCases.length})
           </div>
           <div className="divide-y divide-[#e5dec9] bg-white max-h-[620px] overflow-y-auto">
             {waitingCases.length === 0 ? (

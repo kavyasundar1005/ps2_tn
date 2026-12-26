@@ -5,9 +5,6 @@ import {
   FileText,
   Play,
   Plus,
-  Check,
-  X,
-  Edit3,
   Globe,
   Server,
   CreditCard,
@@ -28,13 +25,43 @@ import { useAppState } from '../context/AppStateContext';
 
 type StepKey = 'complaint' | 'website' | 'who' | 'money' | 'risk' | 'decide';
 
-const STEPS: { key: StepKey; num: number; label: string }[] = [
-  { key: 'complaint', num: 1, label: 'Complaint' },
-  { key: 'website', num: 2, label: 'Website proof' },
-  { key: 'who', num: 3, label: 'Who runs it' },
-  { key: 'money', num: 4, label: 'Money' },
-  { key: 'risk', num: 5, label: 'Risk' },
-  { key: 'decide', num: 6, label: 'Decide' },
+const STEPS: { key: StepKey; num: number; label: string; description: string }[] = [
+  {
+    key: 'complaint',
+    num: 1,
+    label: 'Complaint Intake',
+    description: 'Review NCRP complaint narrative, metadata, and extracted digital indicators',
+  },
+  {
+    key: 'website',
+    num: 2,
+    label: 'Digital Footprint',
+    description: 'Capture live website evidence, redirects, SSL/TLS, and domain infrastructure',
+  },
+  {
+    key: 'who',
+    num: 3,
+    label: 'Entity Correlation',
+    description: 'Trace WHOIS ownership, DNS records, hosting, and cross-case entity links',
+  },
+  {
+    key: 'money',
+    num: 4,
+    label: 'Financial Tracing',
+    description: 'Analyze payment channels, UPI/bank accounts, and merchant gateways',
+  },
+  {
+    key: 'risk',
+    num: 5,
+    label: 'Evidence Assessment',
+    description: 'Evaluate risk indicators, AI-assisted findings, and evidence confidence',
+  },
+  {
+    key: 'decide',
+    num: 6,
+    label: 'Findings & Report',
+    description: 'Compile verified evidence, draft notice, and submit for approval',
+  },
 ];
 
 const PAYMENT_MODE_PILLS = [
@@ -368,8 +395,9 @@ export const ComplaintInvestigationPage: React.FC = () => {
                 <button
                   key={s.key}
                   type="button"
+                  title={s.description}
                   onClick={() => setActiveStep(s.key)}
-                  className={`px-3.5 py-1.5 rounded text-xs font-medium transition-colors ${
+                  className={`px-3 py-2 rounded text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-[#ea580c] text-white'
                       : 'bg-[#162036] text-slate-300 hover:text-white hover:bg-slate-800'
@@ -380,6 +408,9 @@ export const ComplaintInvestigationPage: React.FC = () => {
               );
             })}
           </div>
+          <p className="mt-2.5 text-xs text-slate-300">
+            {STEPS.find((s) => s.key === activeStep)?.description}
+          </p>
         </div>
       </div>
 
@@ -459,9 +490,38 @@ export const ComplaintInvestigationPage: React.FC = () => {
                   </div>
                 )}
                 {showRawJson && (
-                  <pre className="text-[11px] font-mono bg-white border border-[#e5dec9] rounded p-2.5 overflow-x-auto max-h-40">
-                    {JSON.stringify(detail.raw_row_json, null, 2)}
-                  </pre>
+                  <div className="bg-white border border-[#e5dec9] rounded-md p-4 space-y-3">
+                    <div className="border-b border-[#e5dec9] pb-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[#111827]">
+                        Original NCRP Complaint Record
+                      </h3>
+                      <p className="text-[11px] text-[#5c6370]">
+                        Formatted extract from the submitted complaint file
+                      </p>
+                    </div>
+                    {detail.raw_row_json && typeof detail.raw_row_json === 'object' ? (
+                      <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2.5 text-xs">
+                        {Object.entries(detail.raw_row_json).map(([key, val]) => (
+                          <div key={key} className="border-b border-[#f5efe6] pb-1.5">
+                            <dt className="text-[11px] font-medium text-[#5c6370] capitalize">
+                              {key.replace(/_/g, ' ')}
+                            </dt>
+                            <dd className="text-[#111827] mt-0.5 break-words">
+                              {val === null || val === undefined || val === ''
+                                ? 'Not provided'
+                                : typeof val === 'object'
+                                ? Object.entries(val as Record<string, unknown>)
+                                    .map(([k, v]) => `${k.replace(/_/g, ' ')}: ${String(v ?? '')}`)
+                                    .join(' | ')
+                                : String(val)}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    ) : (
+                      <p className="text-xs text-[#5c6370]">No original complaint fields available.</p>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -540,13 +600,12 @@ export const ComplaintInvestigationPage: React.FC = () => {
                       <th className="py-2 px-3 font-medium">Extracted value</th>
                       <th className="py-2 px-3 font-medium">Found by</th>
                       <th className="py-2 px-3 font-medium">Seen before?</th>
-                      <th className="py-2 px-3 font-medium text-right">Correct?</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#e5dec9]">
                     {detail.indicators.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-6 text-center text-[#5c6370]">
+                        <td colSpan={4} className="py-6 text-center text-[#5c6370]">
                           No digital indicators extracted from this complaint.
                         </td>
                       </tr>
@@ -589,59 +648,6 @@ export const ComplaintInvestigationPage: React.FC = () => {
                             <span className="px-2 py-0.5 rounded bg-[#f5efe6] border border-[#e5dec9] text-[11px]">
                               {ind.local_intel_status.replace(/_/g, ' ')}
                             </span>
-                          </td>
-                          <td className="py-2 px-3 text-right">
-                            {ind.link_id && (
-                              <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  title="Confirm"
-                                  onClick={() =>
-                                    runAction(`ind-${ind.link_id}`, async () => {
-                                      await apiClient.updateComplaintIndicator(detail.id, ind.link_id!, {
-                                        officer_status: 'confirmed',
-                                      });
-                                    })
-                                  }
-                                  className={`p-1 rounded border ${
-                                    ind.officer_status === 'confirmed'
-                                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                                      : 'border-[#e5dec9] text-[#5c6370] hover:text-emerald-700'
-                                  }`}
-                                >
-                                  <Check className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  title="Mark incorrect"
-                                  onClick={() =>
-                                    runAction(`ind-${ind.link_id}`, async () => {
-                                      await apiClient.updateComplaintIndicator(detail.id, ind.link_id!, {
-                                        officer_status: 'incorrect',
-                                      });
-                                    })
-                                  }
-                                  className={`p-1 rounded border ${
-                                    ind.officer_status === 'incorrect'
-                                      ? 'bg-red-50 border-red-300 text-red-800'
-                                      : 'border-[#e5dec9] text-[#5c6370] hover:text-red-700'
-                                  }`}
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  title="Edit value"
-                                  onClick={() => {
-                                    setEditingLinkId(ind.link_id || null);
-                                    setEditingVal(ind.normalized_value);
-                                  }}
-                                  className="p-1 rounded border border-[#e5dec9] text-[#5c6370] hover:text-[#111827]"
-                                >
-                                  <Edit3 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            )}
                           </td>
                         </tr>
                       ))
@@ -1663,9 +1669,16 @@ export const ComplaintInvestigationPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Proof and action: Section 79(3)(b) Draft & Watch List */}
+              {/* Evidence Summary & Enforcement Action */}
               <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-4">
-                <h2 className="text-sm font-semibold text-[#111827]">Proof and action</h2>
+                <div>
+                  <h2 className="text-sm font-semibold text-[#111827]">
+                    Evidence Summary & Enforcement Action
+                  </h2>
+                  <p className="text-xs text-[#5c6370] mt-0.5">
+                    Prepare takedown notices, update watch-list monitoring, and compile supporting evidence for approval.
+                  </p>
+                </div>
 
                 <div className="bg-white border border-[#e5dec9] rounded p-3 space-y-2.5 text-xs">
                   <div className="font-medium text-[#111827]">Draft Section 79(3)(b) Notice</div>

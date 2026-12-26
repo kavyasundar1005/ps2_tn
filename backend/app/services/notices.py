@@ -22,7 +22,8 @@ from app.models.models import (
 
 
 def _safe_pdf_text(text: str) -> str:
-    return text.encode("latin-1", errors="replace").decode("latin-1")
+    cleaned = text.replace("\u2014", "-").replace("\u2013", "-")
+    return cleaned.encode("latin-1", errors="replace").decode("latin-1")
 
 
 def _write_notice_files(notice_id: str, version_num: int, draft_text: str, is_approved: bool) -> tuple[str, str, str]:
@@ -43,19 +44,93 @@ def _write_notice_files(notice_id: str, version_num: int, draft_text: str, is_ap
         doc.add_paragraph(line)
     doc.save(str(docx_path))
 
-    # 2. Formal PDF
+    # 2. Formal Structured PDF
     pdf_path = out_dir / f"sec79_{notice_id[:8]}_v{version_num}.pdf"
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
+
+    class NoticePDF(FPDF):
+        def header(self):
+            self.set_fill_color(13, 20, 36)
+            self.rect(0, 0, 210, 18, "F")
+            self.set_font("Helvetica", "B", 10)
+            self.set_text_color(234, 88, 12)
+            self.set_xy(12, 5)
+            self.cell(0, 5, "CYBER PATROL | INFORMATION TECHNOLOGY ACT, 2000 - SECTION 79(3)(b)", ln=False)
+            self.set_font("Helvetica", "", 8)
+            self.set_text_color(203, 213, 225)
+            self.set_xy(12, 10)
+            self.cell(0, 4, _safe_pdf_text(f"Notice Ref: SEC79-{notice_id[:8].upper()}  |  Version {version_num}"), ln=False)
+            self.set_text_color(17, 24, 39)
+            self.set_y(23)
+
+        def footer(self):
+            self.set_y(-13)
+            self.set_draw_color(229, 222, 201)
+            self.line(12, self.get_y(), 198, self.get_y())
+            self.set_font("Helvetica", "I", 8)
+            self.set_text_color(92, 99, 112)
+            self.cell(0, 8, f"Authorised Cyber Crime Wing Notice  |  Page {self.page_no()}/{{nb}}", align="C")
+
+    pdf = NoticePDF()
+    pdf.alias_nb_pages()
+    pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_page()
-    pdf.set_font("Helvetica", "B", 11)
+
+    # Status Banner
+    if is_approved:
+        pdf.set_fill_color(236, 253, 245)
+        pdf.set_draw_color(16, 185, 129)
+        pdf.set_text_color(6, 95, 70)
+    else:
+        pdf.set_fill_color(255, 247, 237)
+        pdf.set_draw_color(234, 88, 12)
+        pdf.set_text_color(154, 52, 18)
+    pdf.set_font("Helvetica", "B", 9.5)
     pdf.set_x(pdf.l_margin)
-    pdf.multi_cell(pdf.epw, 7, _safe_pdf_text(f"[{watermark}]"))
+    pdf.cell(pdf.epw, 8, _safe_pdf_text(f"  STATUS: {watermark}"), border=1, ln=1, fill=True)
     pdf.ln(3)
-    pdf.set_font("Helvetica", "", 10)
-    for line in draft_text.splitlines():
-        pdf.set_x(pdf.l_margin)
-        pdf.multi_cell(pdf.epw, 5.5, _safe_pdf_text(line or " "))
+
+    pdf.set_text_color(17, 24, 39)
+    for raw_line in draft_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            pdf.ln(2.5)
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            pdf.set_font("Helvetica", "I", 8.5)
+            pdf.set_text_color(92, 99, 112)
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, 5, _safe_pdf_text(line))
+            pdf.set_text_color(17, 24, 39)
+        elif line[0].isdigit() and ". " in line[:4]:
+            pdf.ln(2)
+            pdf.set_fill_color(245, 239, 230)
+            pdf.set_draw_color(229, 222, 201)
+            pdf.set_font("Helvetica", "B", 9.5)
+            pdf.set_x(pdf.l_margin)
+            pdf.cell(pdf.epw, 6.5, _safe_pdf_text(f"  {line}"), border=1, ln=1, fill=True)
+        elif ":" in line and not line.startswith("http"):
+            key, val = line.split(":", 1)
+            if len(key) <= 28:
+                col1_w = 54
+                col2_w = pdf.epw - col1_w
+                pdf.set_x(pdf.l_margin)
+                pdf.set_font("Helvetica", "B", 8.5)
+                pdf.set_text_color(92, 99, 112)
+                y_before = pdf.get_y()
+                pdf.cell(col1_w, 6, _safe_pdf_text(f" {key.strip()}"), border=1)
+                pdf.set_font("Helvetica", "", 8.5)
+                pdf.set_text_color(17, 24, 39)
+                pdf.multi_cell(col2_w, 6, _safe_pdf_text(f" {val.strip()}"), border=1)
+                if pdf.get_y() < y_before + 6:
+                    pdf.set_y(y_before + 6)
+            else:
+                pdf.set_font("Helvetica", "", 8.5)
+                pdf.set_x(pdf.l_margin)
+                pdf.multi_cell(pdf.epw, 5.5, _safe_pdf_text(line), border=1)
+        else:
+            pdf.set_font("Helvetica", "", 9)
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, 5.5, _safe_pdf_text(line))
     pdf.output(str(pdf_path))
 
     for p in (docx_path, pdf_path):

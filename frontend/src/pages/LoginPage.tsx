@@ -1,51 +1,35 @@
 import React, { useState } from 'react';
-import { ShieldAlert, ShieldCheck, Lock } from 'lucide-react';
+import { ShieldAlert, ShieldCheck, UserCheck, Lock } from 'lucide-react';
 import { useAppState } from '../context/AppStateContext';
+
+type LoginRole = 'investigator' | 'admin';
 
 export const LoginPage: React.FC = () => {
   const { login, logout } = useAppState();
 
-  const [invEmail, setInvEmail] = useState('');
-  const [invPassword, setInvPassword] = useState('');
-  const [invError, setInvError] = useState<string | null>(null);
-  const [invBusy, setInvBusy] = useState(false);
+  const [selectedRole, setSelectedRole] = useState<LoginRole>('investigator');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
-  const [adminEmail, setAdminEmail] = useState('');
-  const [adminPassword, setAdminPassword] = useState('');
-  const [adminError, setAdminError] = useState<string | null>(null);
-  const [adminBusy, setAdminBusy] = useState(false);
-
-  const handleInvestigatorLogin = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setInvError(null);
-    setInvBusy(true);
+    setError(null);
+    setBusy(true);
     try {
-      const user = await login(invEmail.trim(), invPassword);
-      if (user.role === 'admin') {
+      const user = await login(email.trim(), password);
+      if (selectedRole === 'admin' && user.role !== 'admin') {
         logout();
-        setInvError('This account has Admin privileges. Please use the Admin login card.');
+        setError('Admin role required. Switch to Investigator Login to sign in with this account.');
+      } else if (selectedRole === 'investigator' && user.role === 'admin') {
+        logout();
+        setError('This account has Admin privileges. Switch to Admin Login to sign in.');
       }
     } catch (err) {
-      setInvError(err instanceof Error ? err.message : 'Sign-in failed.');
+      setError(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
-      setInvBusy(false);
-    }
-  };
-
-  const handleAdminLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAdminError(null);
-    setAdminBusy(true);
-    try {
-      const user = await login(adminEmail.trim(), adminPassword);
-      if (user.role !== 'admin') {
-        logout();
-        setAdminError('Admin role required. Please sign in using the Investigator card.');
-      }
-    } catch (err) {
-      setAdminError(err instanceof Error ? err.message : 'Sign-in failed.');
-    } finally {
-      setAdminBusy(false);
+      setBusy(false);
     }
   };
 
@@ -72,119 +56,130 @@ export const LoginPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Right Login Cards Panel */}
+      {/* Right Unified Login Panel */}
       <div className="flex-1 flex items-center justify-center p-6 sm:p-12">
-        <div className="w-full max-w-md space-y-6">
-          {/* Investigator Login Card */}
+        <div className="w-full max-w-md">
           <form
-            onSubmit={handleInvestigatorLogin}
-            className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-6"
+            onSubmit={handleSubmit}
+            className="bg-[#fcfaf5] border border-[#e5dec9] rounded-lg p-7 shadow-sm"
           >
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center justify-between mb-5">
               <div>
-                <h2 className="text-base font-semibold text-[#111827]">Investigator sign in</h2>
+                <h2 className="text-lg font-semibold text-[#111827]">
+                  {selectedRole === 'admin' ? 'Admin sign in' : 'Investigator sign in'}
+                </h2>
                 <p className="text-xs text-[#5c6370] mt-0.5">
-                  Intake NCRP files, inspect sites, and submit cases for approval
+                  {selectedRole === 'admin'
+                    ? 'Review submitted cases, approve notices, and manage rules'
+                    : 'Intake NCRP files, inspect sites, and submit cases for approval'}
                 </p>
               </div>
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-[#f5efe6] border border-[#e5dec9] text-[#5c6370]">
-                Officer
+              <span
+                className={`inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded border ${
+                  selectedRole === 'admin'
+                    ? 'bg-orange-50 border-orange-200 text-[#ea580c]'
+                    : 'bg-[#f5efe6] border-[#e5dec9] text-[#5c6370]'
+                }`}
+              >
+                {selectedRole === 'admin' ? (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Admin
+                  </>
+                ) : (
+                  <>
+                    <UserCheck className="w-3.5 h-3.5" />
+                    Officer
+                  </>
+                )}
               </span>
             </div>
 
-            {invError && (
-              <div className="mb-3 px-3 py-2 text-xs text-red-800 bg-red-50 border border-red-200 rounded">
-                {invError}
+            {error && (
+              <div className="mb-4 px-3 py-2.5 text-xs text-red-800 bg-red-50 border border-red-200 rounded">
+                {error}
               </div>
             )}
 
-            <div className="space-y-3">
+            <div className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-[#111827] mb-1">Email</label>
+                <label className="block text-xs font-medium text-[#111827] mb-1.5">
+                  {selectedRole === 'admin' ? 'Admin email' : 'Investigator email'}
+                </label>
                 <input
                   type="email"
                   required
-                  value={invEmail}
-                  onChange={(e) => setInvEmail(e.target.value)}
-                  placeholder="officer@cyberpatrol.local"
-                  className="w-full px-3 py-2 text-sm bg-white border border-[#e5dec9] rounded focus:outline-none focus:border-[#111827]"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder={
+                    selectedRole === 'admin'
+                      ? 'admin@cyberpatrol.local'
+                      : 'karthikeyan@cyberpatrol.local'
+                  }
+                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#e5dec9] rounded-md focus:outline-none focus:border-[#111827] transition-colors"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[#111827] mb-1">Password</label>
+                <label className="block text-xs font-medium text-[#111827] mb-1.5">Password</label>
                 <input
                   type="password"
                   required
-                  value={invPassword}
-                  onChange={(e) => setInvPassword(e.target.value)}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full px-3 py-2 text-sm bg-white border border-[#e5dec9] rounded focus:outline-none focus:border-[#111827]"
+                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-[#e5dec9] rounded-md focus:outline-none focus:border-[#111827] transition-colors"
                 />
               </div>
               <button
                 type="submit"
-                disabled={invBusy}
-                className="w-full py-2 px-4 text-sm font-medium text-white bg-[#111827] hover:bg-[#1f2937] rounded transition-colors disabled:opacity-50"
+                disabled={busy}
+                className="w-full py-2.5 px-4 text-sm font-medium text-white bg-[#111827] hover:bg-[#1f2937] rounded-md transition-colors disabled:opacity-50"
               >
-                {invBusy ? 'Signing in...' : 'Sign in as Investigator'}
+                {busy
+                  ? 'Signing in...'
+                  : selectedRole === 'admin'
+                  ? 'Sign in as Admin'
+                  : 'Sign in as Investigator'}
               </button>
             </div>
-          </form>
 
-          {/* Admin Login Card */}
-          <form
-            onSubmit={handleAdminLogin}
-            className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-6"
-          >
-            <div className="flex items-center justify-between mb-4">
-              <div>
-                <h2 className="text-base font-semibold text-[#111827]">Admin sign in</h2>
-                <p className="text-xs text-[#5c6370] mt-0.5">
-                  Review submitted cases, approve Section 79(3)(b) notices, and manage rules
-                </p>
+            {/* Role Selector Options Below Login Section */}
+            <div className="mt-6 pt-5 border-t border-[#e5dec9]">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-[#5c6370] mb-2.5 text-center">
+                Select login portal
+              </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedRole('investigator');
+                    setError(null);
+                  }}
+                  className={`flex items-center justify-center gap-2 py-2 px-3 rounded-md text-xs font-medium border transition-all ${
+                    selectedRole === 'investigator'
+                      ? 'bg-[#111827] text-white border-[#111827] shadow-sm'
+                      : 'bg-white text-[#5c6370] border-[#e5dec9] hover:bg-[#f5efe6] hover:text-[#111827]'
+                  }`}
+                >
+                  <UserCheck className="w-3.5 h-3.5" />
+                  Investigator Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedRole('admin');
+                    setError(null);
+                  }}
+                  className={`flex items-center justify-center gap-2 py-2 px-3 rounded-md text-xs font-medium border transition-all ${
+                    selectedRole === 'admin'
+                      ? 'bg-[#ea580c] text-white border-[#ea580c] shadow-sm'
+                      : 'bg-white text-[#5c6370] border-[#e5dec9] hover:bg-[#f5efe6] hover:text-[#111827]'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Admin Login
+                </button>
               </div>
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-orange-50 border border-orange-200 text-[#ea580c]">
-                <ShieldCheck className="w-3 h-3" />
-                Admin
-              </span>
-            </div>
-
-            {adminError && (
-              <div className="mb-3 px-3 py-2 text-xs text-red-800 bg-red-50 border border-red-200 rounded">
-                {adminError}
-              </div>
-            )}
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-[#111827] mb-1">Admin email</label>
-                <input
-                  type="email"
-                  required
-                  value={adminEmail}
-                  onChange={(e) => setAdminEmail(e.target.value)}
-                  placeholder="admin@cyberpatrol.local"
-                  className="w-full px-3 py-2 text-sm bg-white border border-[#e5dec9] rounded focus:outline-none focus:border-[#111827]"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#111827] mb-1">Password</label>
-                <input
-                  type="password"
-                  required
-                  value={adminPassword}
-                  onChange={(e) => setAdminPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full px-3 py-2 text-sm bg-white border border-[#e5dec9] rounded focus:outline-none focus:border-[#111827]"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={adminBusy}
-                className="w-full py-2 px-4 text-sm font-medium text-white bg-[#111827] hover:bg-[#1f2937] rounded transition-colors disabled:opacity-50"
-              >
-                {adminBusy ? 'Signing in...' : 'Sign in as Admin'}
-              </button>
             </div>
           </form>
         </div>

@@ -101,7 +101,7 @@ export const AppLayout: React.FC = () => {
   return (
     <div className="min-h-screen flex bg-[#f5efe6] text-[#111827]">
       {/* Desktop Sidebar */}
-      <aside className="hidden md:block w-56 shrink-0 sticky top-0 h-screen">
+      <aside className="hidden md:block w-56 min-w-[14rem] max-w-[14rem] shrink-0 sticky top-0 h-screen border-r border-slate-700/80 shadow-sm z-10">
         {SidebarContent}
       </aside>
 
