@@ -182,6 +182,8 @@ class ComplaintSummaryOut(BaseModel):
     fraud_type: Optional[str] = None
     indicator_count: int
     correlation_count: int
+    notice_count: int = 0
+    latest_notice_status: Optional[str] = None
     latest_verification: Optional[VerificationOut]
     created_at: datetime
     updated_at: datetime
@@ -366,6 +368,8 @@ class RiskFlagDecisionsUpdate(BaseModel):
 class AdminDecisionRequest(BaseModel):
     decision: str = Field(pattern="^(approve_release|send_back)$")
     comment: Optional[str] = Field(default=None, max_length=2000)
+    statutory_grounds: Optional[str] = Field(default=None, max_length=1000)
+    recipient_name: Optional[str] = Field(default=None, max_length=255)
 
 
 class AuditLogOut(BaseModel):
@@ -429,6 +433,12 @@ class Section79NoticeCreate(BaseModel):
     target_indicators: List[str] = []
     compliance_deadline: Optional[str] = Field(default=None, max_length=128)
     custom_text: Optional[str] = None
+    statutory_grounds: Optional[str] = Field(default=None, max_length=1000)
+
+
+class Section79NoticeUpdate(BaseModel):
+    draft_text: str = Field(min_length=10)
+    status: Optional[str] = Field(default=None, pattern="^(draft|under_review)$")
 
 
 class Section79NoticeOut(BaseModel):

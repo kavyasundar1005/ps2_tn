@@ -22,6 +22,7 @@ import {
   type BackendRiskRuleConfig,
 } from '../api/client';
 import { useAppState } from '../context/AppStateContext';
+import { NoticePreviewCard } from '../components/NoticePreviewCard';
 
 type StepKey = 'complaint' | 'website' | 'who' | 'money' | 'risk' | 'decide';
 
@@ -159,6 +160,7 @@ export const ComplaintInvestigationPage: React.FC = () => {
   const [noticeRecipientName, setNoticeRecipientName] = useState('');
   const [noticeDeadline, setNoticeDeadline] = useState('48 hours');
   const [noticeCustomText, setNoticeCustomText] = useState('');
+  const [previewNoticeId, setPreviewNoticeId] = useState<string | null>(null);
 
   const loadDetail = useCallback(async () => {
     if (!id) return;
@@ -1739,31 +1741,54 @@ export const ComplaintInvestigationPage: React.FC = () => {
                   </button>
 
                   {detail.notices.length > 0 && (
-                    <div className="pt-2 border-t border-[#e5dec9] space-y-1.5">
+                    <div className="pt-2 border-t border-[#e5dec9] space-y-2">
                       {detail.notices.map((n) => (
-                        <div key={n.id} className="flex items-center justify-between text-xs">
-                          <span>
-                            v{n.version_number} ·{' '}
-                            <span className="font-medium">
-                              {n.status === 'officer_approved' ? 'Approved' : 'DRAFT'}
-                            </span>
-                          </span>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => apiClient.downloadNotice(n.id, 'pdf')}
-                              className="text-[#ea580c] hover:underline"
-                            >
-                              PDF
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => apiClient.downloadNotice(n.id, 'docx')}
-                              className="text-[#ea580c] hover:underline"
-                            >
-                              DOCX
-                            </button>
+                        <div key={n.id} className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div>
+                              <span className="font-mono font-medium">
+                                Ref: {detail.ncrp_ack_no} (v{n.version_number})
+                              </span>
+                              <span className="ml-2 px-1.5 py-0.5 rounded bg-[#f5efe6] border border-[#e5dec9] text-[11px]">
+                                {n.status === 'officer_approved'
+                                  ? 'Approved'
+                                  : n.status === 'under_review'
+                                  ? 'Under Review'
+                                  : 'Draft'}
+                              </span>
+                              <div className="text-[11px] text-[#5c6370]">
+                                Generated: {new Date(n.created_at).toLocaleString()}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewNoticeId(previewNoticeId === n.id ? null : n.id)
+                                }
+                                className="px-2 py-1 border border-[#e5dec9] rounded text-[#111827] hover:bg-[#f5efe6]"
+                              >
+                                {previewNoticeId === n.id ? 'Hide Notice' : 'View Notice'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => apiClient.downloadNotice(n.id, 'docx')}
+                                className="text-[#ea580c] hover:underline font-medium"
+                              >
+                                Download DOCX
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => apiClient.downloadNotice(n.id, 'pdf')}
+                                className="text-[#ea580c] hover:underline font-medium"
+                              >
+                                Download PDF
+                              </button>
+                            </div>
                           </div>
+                          {previewNoticeId === n.id && (
+                            <NoticePreviewCard notice={n} />
+                          )}
                         </div>
                       ))}
                     </div>

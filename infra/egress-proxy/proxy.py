@@ -1,9 +1,11 @@
-"""Validating Egress Proxy for isolated Playwright container (prevents SSRF & DNS rebinding)."""
+
+"""Restricted outbound proxy for the isolated website inspector."""
+
 import http.server
 import ipaddress
+import select
 import socket
 import socketserver
-from urllib.parse import urlparse
 
 BLOCKED_NETS = [
     ipaddress.ip_network("10.0.0.0/8"),
@@ -18,58 +20,118 @@ BLOCKED_NETS = [
 ]
 
 
-def is_blocked_ip(ip_str: str) -> bool:
-    ip_obj = ipaddress.ip_address(ip_str)
-    if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
-        return True
-    return any(ip_obj in net for net in BLOCKED_NETS)
+def is_blocked_ip(value: str) -> bool:
+    ip = ipaddress.ip_address(value)
+
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+
+    return (
+        not ip.is_global
+        or any(ip in network for network in BLOCKED_NETS)
+    )
 
 
 def resolve_and_validate(host: str) -> str:
-    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    # Reject malformed hostnames and IP literals that are not public.
+    if not host or any(c in host for c in "/\\@?#"):
+        raise ValueError("Invalid hostname")
+
+    infos = socket.getaddrinfo(
+        host, None, type=socket.SOCK_STREAM
+    )
+
     if not infos:
-        raise ValueError("DNS resolution returned no records")
-    for info in infos:
-        ip_str = info[4][0]
-        if is_blocked_ip(ip_str):
-            raise ValueError(f"Blocked internal/private IP {ip_str}")
-    return infos[0][4][0]
+        raise ValueError("DNS returned no addresses")
+
+    addresses = {info[4][0] for info in infos}
+
+    # Reject the entire hostname if ANY result is non-public.
+    for address in addresses:
+        if is_blocked_ip(address):
+            raise ValueError("Hostname resolves to a blocked address")
+
+    return next(iter(addresses))
 
 
 class ValidatingProxyHandler(http.server.BaseHTTPRequestHandler):
+
     def do_CONNECT(self):
-        host, _, port_str = self.path.partition(":")
-        port = int(port_str or 443)
-        if port not in (80, 443):
-            self.send_error(403, "Only ports 80 and 443 allowed")
-            return
         try:
+            host, separator, port_text = self.path.rpartition(":")
+            if not separator:
+                raise ValueError("Invalid CONNECT destination")
+
+            host = host.strip("[]")
+            port = int(port_text)
+
+            if port not in (80, 443):
+                raise ValueError("Only ports 80 and 443 are allowed")
+
             validated_ip = resolve_and_validate(host)
-            upstream = socket.create_connection((validated_ip, port), timeout=10)
-        except Exception as exc:
-            self.send_error(403, f"SSRF/DNS blocked: {exc}")
+
+            upstream = socket.create_connection(
+                (validated_ip, port), timeout=10
+            )
+            upstream.settimeout(None)
+
+        except Exception:
+            self.send_error(403, "Destination blocked or invalid")
             return
+
         self.send_response(200, "Connection Established")
         self.end_headers()
+
         self._tunnel(self.connection, upstream)
 
-    def _tunnel(self, client_sock, upstream_sock):
-        import select
-        socks = [client_sock, upstream_sock]
+    def do_GET(self):
+        self.send_error(403, "Only HTTPS CONNECT is supported")
+
+    def do_POST(self):
+        self.send_error(403, "Only HTTPS CONNECT is supported")
+
+    def _tunnel(self, client, upstream):
+        sockets = [client, upstream]
+
         try:
             while True:
-                r, _, _ = select.select(socks, [], [], 15)
-                if not r:
+                readable, _, _ = select.select(
+                    sockets, [], [], 15
+                )
+
+                if not readable:
                     break
-                for s in r:
-                    data = s.recv(8192)
+
+                for current in readable:
+                    data = current.recv(8192)
+
                     if not data:
                         return
-                    (upstream_sock if s is client_sock else client_sock).sendall(data)
+
+                    destination = (
+                        upstream if current is client else client
+                    )
+                    destination.sendall(data)
+
+        except (OSError, ValueError):
+            pass
+
         finally:
-            upstream_sock.close()
+            upstream.close()
+
+    def log_message(self, format, *args):
+        pass
+
+
+class ThreadedProxy(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 20
 
 
 if __name__ == "__main__":
-    with socketserver.ThreadingTCPServer(("0.0.0.0", 8888), ValidatingProxyHandler) as httpd:
-        httpd.serve_forever()
+    with ThreadedProxy(
+        ("0.0.0.0", 8888),
+        ValidatingProxyHandler
+    ) as server:
+        server.serve_forever()

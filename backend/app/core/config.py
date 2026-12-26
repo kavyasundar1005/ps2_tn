@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     REPORTS_STORAGE_DIR: str = "./storage/reports"
     NOTICES_STORAGE_DIR: str = "./storage/notices"
     MONITORING_ENABLED: bool = False
+    NOTICE_COMMUNICATION_MODE: str = ""
+    NOTICE_DEPARTMENT_NAME: str = ""
+    NOTICE_OFFICIAL_EMAIL: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

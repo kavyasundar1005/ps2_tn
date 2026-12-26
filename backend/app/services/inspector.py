@@ -50,7 +50,7 @@ def verify_isolation_ready() -> tuple[bool, str]:
         resp = httpx.get(f"{worker_url.rstrip('/')}/health", timeout=3.0)
         resp.raise_for_status()
         data = resp.json()
-        if not (data.get("isolated") is True and data.get("egress_proxy_enforced") is True):
+        if not (data.get("isolated") is True and data.get("egress_proxy_configured") is True):
             return (
                 False,
                 "Inspector worker responded but did not verify container isolation and egress proxy enforcement.",

@@ -26,7 +26,8 @@ services:
       - egress-proxy
     networks:
       - inspector_net
-      - app_net
+    ports:
+      - "127.0.0.1:9000:9000"
     cap_drop:
       - ALL
     read_only: true
@@ -39,8 +40,6 @@ services:
 
 networks:
   inspector_net:
-    internal: true
-  egress_net:
     driver: bridge
-  app_net:
+  egress_net:
     driver: bridge

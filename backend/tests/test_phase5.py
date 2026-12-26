@@ -156,7 +156,8 @@ def test_phase5_verification_notices_reports_and_monitoring(tmp_path: Path):
     assert n1.status_code == 201
     assert n1.json()["version_number"] == 1
     assert n1.json()["status"] == "draft"
-    assert "[PLACEHOLDER:" in n1.json()["draft_text"]
+    assert "[Requires manual completion:" in n1.json()["draft_text"]
+    assert "Intimation under Section 79(3)(b) of the IT Act, 2000" in n1.json()["draft_text"]
 
     n2 = client.post(
         f"/api/v1/complaints/{c1['id']}/notices/draft",

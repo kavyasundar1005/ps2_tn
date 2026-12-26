@@ -204,7 +204,7 @@ def test_complete_end_to_end_investigation_workflow(tmp_path: Path):
         json={"decisions": {"Payment Signals": True}},
     ).status_code == 200
 
-    # Send back requires comment
+    # Send back requires comment and must NOT generate a notice
     assert client.post(
         f"/api/v1/complaints/{c1['id']}/admin-decision",
         headers=adm_hdrs,
@@ -215,8 +215,58 @@ def test_complete_end_to_end_investigation_workflow(tmp_path: Path):
         headers=adm_hdrs,
         json={"decision": "send_back", "comment": "Please attach WHOIS screenshot."},
     ).status_code == 200
+    assert len(client.get(f"/api/v1/complaints/{c1['id']}", headers=hdrs).json()["notices"]) == 1
 
-    # Approve and release notice via Admin
+    # Approve and verify auto-generation on a fresh verified case (c2)
+    assert client.post(
+        f"/api/v1/complaints/{c2['id']}/verify",
+        headers=hdrs,
+        json={
+            "action_type": "accept_ai",
+            "decision": "confirmed_fraud",
+            "final_category": "fake_government",
+            "remarks": "Verified duplicate scam site.",
+            "submit_to_admin": True,
+        },
+    ).status_code == 201
+    auto_app = client.post(
+        f"/api/v1/complaints/{c2['id']}/admin-decision",
+        headers=adm_hdrs,
+        json={"decision": "approve_release", "comment": "Approved for draft."},
+    )
+    assert auto_app.status_code == 200
+    auto_nid = auto_app.json()["generated_notice_id"]
+    assert auto_nid is not None
+    # Duplicate approval must not create a second initial notice
+    client.post(
+        f"/api/v1/complaints/{c2['id']}/admin-decision",
+        headers=adm_hdrs,
+        json={"decision": "approve_release"},
+    )
+    c2_detail_adm = client.get(f"/api/v1/complaints/{c2['id']}", headers=adm_hdrs).json()
+    assert len(c2_detail_adm["notices"]) == 1
+    assert c2_detail_adm["notices"][0]["status"] == "draft"
+    draft_txt = c2_detail_adm["notices"][0]["draft_text"]
+    assert "Intimation under Section 79(3)(b) of the IT Act, 2000" in draft_txt
+    assert "Insp. E2E" in draft_txt
+    assert "https://parivahan-e2e-safe.in/home" in draft_txt
+    assert "[Requires manual completion:" in draft_txt
+
+    # Admin edits draft -> Inspector sees updated draft -> Both can download DOCX & PDF
+    edited = client.put(
+        f"/api/v1/notices/{auto_nid}",
+        headers=adm_hdrs,
+        json={"draft_text": c2_detail_adm["notices"][0]["draft_text"] + "\n[Reviewed by Admin]"},
+    )
+    assert edited.status_code == 200 and edited.json()["status"] == "under_review"
+    c2_detail_insp = client.get(f"/api/v1/complaints/{c2['id']}", headers=hdrs).json()
+    assert "[Reviewed by Admin]" in c2_detail_insp["notices"][0]["draft_text"]
+    assert client.get(f"/api/v1/notices/{auto_nid}/download?fmt=docx", headers=adm_hdrs).content.startswith(b"PK")
+    assert client.get(f"/api/v1/notices/{auto_nid}/download?fmt=pdf", headers=adm_hdrs).content.startswith(b"%PDF")
+    assert client.get(f"/api/v1/notices/{auto_nid}/download?fmt=docx", headers=hdrs).content.startswith(b"PK")
+    assert client.get(f"/api/v1/notices/{auto_nid}/download?fmt=pdf", headers=hdrs).content.startswith(b"%PDF")
+
+    # Approve c1 via Admin
     app_adm = client.post(
         f"/api/v1/complaints/{c1['id']}/admin-decision",
         headers=adm_hdrs,

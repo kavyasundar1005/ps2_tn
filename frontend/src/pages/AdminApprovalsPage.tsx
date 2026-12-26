@@ -6,6 +6,7 @@ import {
   type BackendComplaintDetail,
   type BackendComplaintSummary,
 } from '../api/client';
+import { NoticePreviewCard } from '../components/NoticePreviewCard';
 import { useAppState } from '../context/AppStateContext';
 
 export const AdminApprovalsPage: React.FC = () => {
@@ -15,6 +16,9 @@ export const AdminApprovalsPage: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<BackendComplaintDetail | null>(null);
   const [noticeText, setNoticeText] = useState('');
+  const [noticePreviewMode, setNoticePreviewMode] = useState(true);
+  const [statutoryGrounds, setStatutoryGrounds] = useState('');
+  const [platformName, setPlatformName] = useState('');
   const [comment, setComment] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,18 +80,40 @@ export const AdminApprovalsPage: React.FC = () => {
     setError(null);
     try {
       const latest = detail.notices[0];
-      await apiClient.createNoticeDraft(detail.id, {
-        recipient_type: latest?.recipient_type || 'domain_registrar',
-        recipient_name: latest?.recipient_name || '',
-        target_indicators:
-          latest?.target_indicators || detail.indicators.map((i) => i.normalized_value).slice(0, 5),
-        compliance_deadline: latest?.compliance_deadline || '48 hours',
-        custom_text: noticeText,
-      });
+      if (latest && latest.status !== 'officer_approved') {
+        await apiClient.updateNoticeDraft(latest.id, {
+          draft_text: noticeText,
+          status: 'under_review',
+        });
+      } else {
+        await apiClient.createNoticeDraft(detail.id, {
+          recipient_type: latest?.recipient_type || 'intermediary_platform',
+          recipient_name: latest?.recipient_name || platformName || '',
+          target_indicators:
+            latest?.target_indicators || detail.indicators.map((i) => i.normalized_value).slice(0, 5),
+          compliance_deadline: latest?.compliance_deadline || '48 hours',
+          custom_text: noticeText,
+        });
+      }
       await loadSelected(detail.id);
-      setBanner('Notice draft updated.');
+      setBanner('Notice draft updated and synced to Investigator view.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save notice edit.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApproveNotice = async () => {
+    if (!detail || !detail.notices[0]) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiClient.approveNotice(detail.notices[0].id);
+      await loadSelected(detail.id);
+      setBanner('Notice marked Approved for authorised issuance.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to approve notice.');
     } finally {
       setBusy(false);
     }
@@ -106,13 +132,15 @@ export const AdminApprovalsPage: React.FC = () => {
       await apiClient.submitAdminDecision(detail.id, {
         decision,
         comment: comment.trim() || undefined,
+        statutory_grounds: statutoryGrounds.trim() || undefined,
+        recipient_name: platformName.trim() || undefined,
       });
       await refreshAll();
       await loadSelected(detail.id);
       setBanner(
         decision === 'approve_release'
-          ? 'Case approved and Section 79(3)(b) notice released.'
-          : 'Case sent back to Investigator with your comment.'
+          ? 'Case approved and Section 79(3)(b) notice draft generated.'
+          : 'Case sent back to Investigator (no notice generated).'
       );
       setComment('');
     } catch (err) {
@@ -271,30 +299,48 @@ export const AdminApprovalsPage: React.FC = () => {
                 )}
               </div>
 
-              {/* Draft Section 79(3)(b) Notice */}
+              {/* Notice Generated Section */}
               <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="text-sm font-semibold text-[#111827]">
-                      Draft Section 79(3)(b) notice
-                    </h2>
-                    <p className="text-xs text-[#5c6370]">
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-sm font-semibold text-[#111827]">
+                        {latestNotice ? 'Notice Generated — Section 79(3)(b)' : 'Section 79(3)(b) Notice Draft'}
+                      </h2>
+                      {latestNotice && (
+                        <span
+                          className={`text-[11px] font-medium px-2 py-0.5 rounded border ${
+                            latestNotice.status === 'officer_approved'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : latestNotice.status === 'under_review'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-stone-100 text-[#111827] border-[#e5dec9]'
+                          }`}
+                        >
+                          {latestNotice.status === 'officer_approved'
+                            ? 'Approved'
+                            : latestNotice.status === 'under_review'
+                            ? 'Under Review'
+                            : 'Draft'}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[#5c6370] mt-0.5">
                       {latestNotice
-                        ? `Version ${latestNotice.version_number} · Status: ${
-                            latestNotice.status === 'officer_approved' ? 'Approved' : 'DRAFT'
-                          }`
-                        : 'No draft created yet by investigator.'}
+                        ? `Ref. No.: ${detail.ncrp_ack_no} (v${latestNotice.version_number}) · Generated: ${new Date(
+                            latestNotice.created_at
+                          ).toLocaleString()}`
+                        : 'Notice draft will be automatically generated when you approve this case.'}
                     </p>
                   </div>
                   {latestNotice && (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => apiClient.downloadNotice(latestNotice.id, 'pdf')}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[#e5dec9] bg-white rounded"
+                        onClick={() => setNoticePreviewMode(!noticePreviewMode)}
+                        className="px-2.5 py-1 text-xs border border-[#e5dec9] bg-white rounded"
                       >
-                        <Download className="w-3 h-3" />
-                        <span>PDF</span>
+                        {noticePreviewMode ? 'Edit Draft' : 'Preview'}
                       </button>
                       <button
                         type="button"
@@ -304,35 +350,91 @@ export const AdminApprovalsPage: React.FC = () => {
                         <Download className="w-3 h-3" />
                         <span>DOCX</span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => apiClient.downloadNotice(latestNotice.id, 'pdf')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[#e5dec9] bg-white rounded"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>PDF</span>
+                      </button>
                     </div>
                   )}
                 </div>
 
-                <textarea
-                  rows={8}
-                  value={noticeText}
-                  onChange={(e) => setNoticeText(e.target.value)}
-                  placeholder="Edit draft Section 79(3)(b) notice text..."
-                  className="w-full p-3 text-xs font-mono bg-white border border-[#e5dec9] rounded"
-                />
-                <button
-                  type="button"
-                  disabled={busy || !noticeText.trim()}
-                  onClick={handleSaveNoticeEdit}
-                  className="px-3 py-1.5 text-xs font-medium bg-white border border-[#e5dec9] hover:bg-[#f5efe6] rounded disabled:opacity-50"
-                >
-                  Save notice changes (new version)
-                </button>
+                {latestNotice && (
+                  <>
+                    {noticePreviewMode ? (
+                      <NoticePreviewCard notice={latestNotice} />
+                    ) : (
+                      <>
+                        <textarea
+                          rows={12}
+                          value={noticeText}
+                          onChange={(e) => setNoticeText(e.target.value)}
+                          placeholder="Edit draft Section 79(3)(b) notice text..."
+                          className="w-full p-3 text-xs font-mono bg-white border border-[#e5dec9] rounded"
+                        />
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busy || !noticeText.trim()}
+                            onClick={handleSaveNoticeEdit}
+                            className="px-3 py-1.5 text-xs font-medium bg-[#111827] text-white rounded disabled:opacity-50"
+                          >
+                            Save draft changes
+                          </button>
+                          {latestNotice.status !== 'officer_approved' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={handleApproveNotice}
+                              className="px-3 py-1.5 text-xs font-medium bg-emerald-700 text-white rounded disabled:opacity-50"
+                            >
+                              Mark Notice Approved
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
               </div>
 
               {/* Your Decision */}
               <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
                 <h2 className="text-sm font-semibold text-[#111827]">Your decision</h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="block text-[#5c6370] mb-1">
+                      Intermediary / Platform name (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={platformName}
+                      onChange={(e) => setPlatformName(e.target.value)}
+                      placeholder="e.g. NIXI / Platform Grievance Officer"
+                      className="w-full px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[#5c6370] mb-1">
+                      Statutory grounds (optional, reviewed)
+                    </label>
+                    <input
+                      type="text"
+                      value={statutoryGrounds}
+                      onChange={(e) => setStatutoryGrounds(e.target.value)}
+                      placeholder="Leave blank for [To be provided]"
+                      className="w-full px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                    />
+                  </div>
+                </div>
                 <textarea
                   rows={3}
                   value={comment}
                   onChange={(e) => setComment(e.target.value)}
-                  placeholder="Admin review comment (required if sending back to investigator)..."
+                  placeholder="Admin review comment (required if sending back / rejecting)..."
                   className="w-full p-3 text-xs bg-white border border-[#e5dec9] rounded"
                 />
                 <div className="flex flex-wrap gap-3">
@@ -343,7 +445,7 @@ export const AdminApprovalsPage: React.FC = () => {
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#111827] hover:bg-[#1f2937] text-white rounded disabled:opacity-50"
                   >
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                    <span>Approve and release notice</span>
+                    <span>Approve case &amp; generate notice draft</span>
                   </button>
                   <button
                     type="button"

@@ -78,6 +78,7 @@ from app.schemas.schemas import (
     RiskRuleConfigUpdate,
     Section79NoticeCreate,
     Section79NoticeOut,
+    Section79NoticeUpdate,
     TokenResponse,
     TransactionCreate,
     TransactionOut,
@@ -99,7 +100,11 @@ from app.services.domain_intel import enrich_domain_intelligence
 from app.services.ingestion import process_upload_batch
 from app.services.inspector import inspect_website_for_complaint
 from app.services.monitoring import run_monitoring_check
-from app.services.notices import approve_section_79_notice, generate_section_79_draft
+from app.services.notices import (
+    approve_section_79_notice,
+    generate_section_79_draft,
+    update_section_79_draft,
+)
 from app.services.orchestrator import run_investigation_orchestrator
 from app.services.reports import build_linked_case_pdf_bytes, generate_consolidated_report
 from app.services.risk_config import DEFAULT_FRAUD_CATEGORIES, get_active_risk_config
@@ -214,6 +219,8 @@ def _build_complaint_summary(
     cmp: Complaint,
     corr_count: int,
     latest_risk: Optional[RiskAssessment] = None,
+    notice_count: int = 0,
+    latest_notice_status: Optional[str] = None,
 ) -> ComplaintSummaryOut:
     ind_count = len(cmp.indicator_links)
     latest_ver = (
@@ -255,6 +262,8 @@ def _build_complaint_summary(
         fraud_type=latest_risk.fraud_type if latest_risk else None,
         indicator_count=ind_count,
         correlation_count=corr_count,
+        notice_count=notice_count,
+        latest_notice_status=latest_notice_status,
         latest_verification=VerificationOut.model_validate(latest_ver) if latest_ver else None,
         created_at=cmp.created_at,
         updated_at=cmp.updated_at,
@@ -520,8 +529,21 @@ def list_complaints(
     for r in risk_rows:
         if r.complaint_id not in latest_risk_map:
             latest_risk_map[r.complaint_id] = r
+    notice_rows = db.scalars(select(Section79Notice).order_by(Section79Notice.version_number.desc())).all()
+    notice_counts: dict[str, int] = {}
+    latest_notice_status_map: dict[str, str] = {}
+    for n in notice_rows:
+        notice_counts[n.complaint_id] = notice_counts.get(n.complaint_id, 0) + 1
+        if n.complaint_id not in latest_notice_status_map:
+            latest_notice_status_map[n.complaint_id] = n.status
     return [
-        _build_complaint_summary(cmp, corr_counts.get(cmp.id, 0), latest_risk_map.get(cmp.id))
+        _build_complaint_summary(
+            cmp,
+            corr_counts.get(cmp.id, 0),
+            latest_risk_map.get(cmp.id),
+            notice_counts.get(cmp.id, 0),
+            latest_notice_status_map.get(cmp.id),
+        )
         for cmp in complaints
     ]
 
@@ -673,7 +695,13 @@ def get_complaint_detail(
         .limit(50)
     ).all()
 
-    summary = _build_complaint_summary(cmp, len(correlations), risk_rows[0] if risk_rows else None)
+    summary = _build_complaint_summary(
+        cmp,
+        len(correlations),
+        risk_rows[0] if risk_rows else None,
+        len(notice_rows),
+        notice_rows[0].status if notice_rows else None,
+    )
     return ComplaintDetailOut(
         **summary.model_dump(),
         crime_additional_info=cmp.crime_additional_info,
@@ -997,8 +1025,32 @@ def create_section79_draft(
             actor_name=current_user.full_name,
             compliance_deadline=payload.compliance_deadline,
             custom_text=payload.custom_text,
+            statutory_grounds=payload.statutory_grounds,
         )
         return Section79NoticeOut.model_validate(notice)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/notices/{notice_id}", response_model=Section79NoticeOut)
+def edit_notice_draft(
+    notice_id: str,
+    payload: Section79NoticeUpdate,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    notice = db.get(Section79Notice, notice_id)
+    if not notice:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    try:
+        updated = update_section_79_draft(
+            db=db,
+            notice=notice,
+            draft_text=payload.draft_text,
+            actor_name=current_user.full_name,
+            status=payload.status,
+        )
+        return Section79NoticeOut.model_validate(updated)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1502,22 +1554,35 @@ def admin_case_decision(
         db.commit()
         return {"complaint_id": cmp.id, "admin_review_status": cmp.admin_review_status, "admin_comment": cmp.admin_comment}
 
-    # approve_release
+    # approve_release: approve case and auto-generate initial Section 79(3)(b) draft if none exists
     cmp.admin_review_status = "approved"
     cmp.admin_comment = payload.comment.strip() if payload.comment else None
     cmp.admin_reviewed_by = current_user.full_name
     cmp.admin_reviewed_at = datetime.now(timezone.utc)
     cmp.processing_status = "verified"
 
-    latest_notice = db.scalar(
+    existing_notice = db.scalar(
         select(Section79Notice)
         .where(Section79Notice.complaint_id == cmp.id)
         .order_by(Section79Notice.version_number.desc())
     )
-    approved_notice_id = None
-    if latest_notice and latest_notice.status != "officer_approved":
-        approve_section_79_notice(db, latest_notice, current_user.id, current_user.full_name)
-        approved_notice_id = latest_notice.id
+    generated_notice_id = existing_notice.id if existing_notice else None
+    if not existing_notice:
+        try:
+            auto_notice = generate_section_79_draft(
+                db=db,
+                complaint=cmp,
+                recipient_type="intermediary_platform",
+                recipient_name=payload.recipient_name or "",
+                target_indicators=[],
+                actor_id=current_user.id,
+                actor_name=current_user.full_name,
+                statutory_grounds=payload.statutory_grounds,
+            )
+            generated_notice_id = auto_notice.id
+        except ValueError:
+            # E.g. complaint not verified or marked false_positive; do not crash approval
+            generated_notice_id = None
 
     db.add(
         AuditLog(
@@ -1525,14 +1590,14 @@ def admin_case_decision(
             action="admin_approved_case",
             entity_type="complaint",
             entity_id=cmp.id,
-            details={"approved_notice_id": approved_notice_id, "comment": cmp.admin_comment},
+            details={"generated_notice_id": generated_notice_id, "comment": cmp.admin_comment},
         )
     )
     db.commit()
     return {
         "complaint_id": cmp.id,
         "admin_review_status": cmp.admin_review_status,
-        "approved_notice_id": approved_notice_id,
+        "generated_notice_id": generated_notice_id,
     }
 
 
@@ -1937,22 +2002,35 @@ def admin_case_decision(
         db.commit()
         return {"complaint_id": cmp.id, "admin_review_status": cmp.admin_review_status, "admin_comment": cmp.admin_comment}
 
-    # approve_release
+    # approve_release: approve case and auto-generate initial Section 79(3)(b) draft if none exists
     cmp.admin_review_status = "approved"
     cmp.admin_comment = payload.comment.strip() if payload.comment else None
     cmp.admin_reviewed_by = current_user.full_name
     cmp.admin_reviewed_at = datetime.now(timezone.utc)
     cmp.processing_status = "verified"
 
-    latest_notice = db.scalar(
+    existing_notice = db.scalar(
         select(Section79Notice)
         .where(Section79Notice.complaint_id == cmp.id)
         .order_by(Section79Notice.version_number.desc())
     )
-    approved_notice_id = None
-    if latest_notice and latest_notice.status != "officer_approved":
-        approve_section_79_notice(db, latest_notice, current_user.id, current_user.full_name)
-        approved_notice_id = latest_notice.id
+    generated_notice_id = existing_notice.id if existing_notice else None
+    if not existing_notice:
+        try:
+            auto_notice = generate_section_79_draft(
+                db=db,
+                complaint=cmp,
+                recipient_type="intermediary_platform",
+                recipient_name=payload.recipient_name or "",
+                target_indicators=[],
+                actor_id=current_user.id,
+                actor_name=current_user.full_name,
+                statutory_grounds=payload.statutory_grounds,
+            )
+            generated_notice_id = auto_notice.id
+        except ValueError:
+            # E.g. complaint not verified or marked false_positive; do not crash approval
+            generated_notice_id = None
 
     db.add(
         AuditLog(
@@ -1960,14 +2038,14 @@ def admin_case_decision(
             action="admin_approved_case",
             entity_type="complaint",
             entity_id=cmp.id,
-            details={"approved_notice_id": approved_notice_id, "comment": cmp.admin_comment},
+            details={"generated_notice_id": generated_notice_id, "comment": cmp.admin_comment},
         )
     )
     db.commit()
     return {
         "complaint_id": cmp.id,
         "admin_review_status": cmp.admin_review_status,
-        "approved_notice_id": approved_notice_id,
+        "generated_notice_id": generated_notice_id,
     }
 
 

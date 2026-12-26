@@ -1,8 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
-import { Plus, Search, AlertTriangle, ArrowRight } from 'lucide-react';
-import { apiClient, type BackendDashboardSummary } from '../api/client';
+import { Plus, Search, AlertTriangle, ArrowRight, FileText, Download, X } from 'lucide-react';
+import {
+  apiClient,
+  type BackendDashboardSummary,
+  type BackendSection79Notice,
+} from '../api/client';
 import { useAppState } from '../context/AppStateContext';
+import { NoticePreviewCard } from '../components/NoticePreviewCard';
 
 function riskBadgeClass(level?: string | null): string {
   const l = (level || '').toLowerCase();
@@ -50,6 +55,25 @@ export const HomePage: React.FC = () => {
   const [riskFilter, setRiskFilter] = useState('all');
   const [stageFilter, setStageFilter] = useState('all');
   const [typeFilter, setTypeFilter] = useState('all');
+  const [noticeModal, setNoticeModal] = useState<{
+    ackNo: string;
+    notice: BackendSection79Notice;
+  } | null>(null);
+  const [noticeLoadingId, setNoticeLoadingId] = useState<string | null>(null);
+
+  const openNoticePreview = async (complaintId: string, ackNo: string) => {
+    setNoticeLoadingId(complaintId);
+    try {
+      const detail = await apiClient.getComplaintDetail(complaintId);
+      if (detail.notices.length > 0) {
+        setNoticeModal({ ackNo, notice: detail.notices[0] });
+      }
+    } catch (err) {
+      setDashError(err instanceof Error ? err.message : 'Unable to load notice.');
+    } finally {
+      setNoticeLoadingId(null);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -336,7 +360,18 @@ export const HomePage: React.FC = () => {
                           {st.label}
                         </span>
                       </td>
-                      <td className="py-2.5 px-4 text-right">
+                      <td className="py-2.5 px-4 text-right space-x-2">
+                        {c.notice_count != null && c.notice_count > 0 && (
+                          <button
+                            type="button"
+                            disabled={noticeLoadingId === c.id}
+                            onClick={() => openNoticePreview(c.id, c.ncrp_ack_no)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#111827] bg-white border border-[#e5dec9] hover:bg-[#f5efe6] rounded transition-colors"
+                          >
+                            <FileText className="w-3 h-3 text-[#ea580c]" />
+                            <span>{noticeLoadingId === c.id ? '...' : 'View Notice'}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => navigate(`/complaints/${c.id}`)}
@@ -429,6 +464,60 @@ export const HomePage: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Inspector View Notice Modal */}
+      {noticeModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md max-w-3xl w-full max-h-[90vh] flex flex-col">
+            <div className="px-5 py-3.5 border-b border-[#e5dec9] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-[#111827]">
+                  Section 79(3)(b) Notice — <span className="font-mono">{noticeModal.ackNo}</span>
+                </h3>
+                <p className="text-xs text-[#5c6370]">
+                  Ref. No.: {noticeModal.ackNo} (v{noticeModal.notice.version_number}) · Generated:{' '}
+                  {new Date(noticeModal.notice.created_at).toLocaleString()} · Status:{' '}
+                  <strong>
+                    {noticeModal.notice.status === 'officer_approved'
+                      ? 'Approved'
+                      : noticeModal.notice.status === 'under_review'
+                      ? 'Under Review'
+                      : 'Draft'}
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNoticeModal(null)}
+                className="p-1 text-[#5c6370] hover:text-[#111827]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto flex-1">
+              <NoticePreviewCard notice={noticeModal.notice} />
+            </div>
+            <div className="px-5 py-3 border-t border-[#e5dec9] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => apiClient.downloadNotice(noticeModal.notice.id, 'docx')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#111827] text-white rounded"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download DOCX</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => apiClient.downloadNotice(noticeModal.notice.id, 'pdf')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-[#e5dec9] text-[#111827] rounded"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download PDF</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

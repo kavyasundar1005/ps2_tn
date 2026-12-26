@@ -87,7 +87,7 @@ export interface BackendSection79Notice {
   legal_basis: string;
   compliance_deadline: string | null;
   draft_text: string;
-  status: 'draft' | 'officer_approved';
+  status: 'draft' | 'under_review' | 'officer_approved';
   drafted_by_name: string;
   approved_by_name: string | null;
   approved_at: string | null;
@@ -159,6 +159,8 @@ export interface BackendComplaintSummary {
   fraud_type?: string | null;
   indicator_count: number;
   correlation_count: number;
+  notice_count?: number;
+  latest_notice_status?: string | null;
   latest_verification: BackendVerification | null;
   created_at: string;
   updated_at: string;
@@ -628,6 +630,18 @@ export const apiClient = {
     return handleJson<BackendSection79Notice>(res);
   },
 
+  async updateNoticeDraft(
+    noticeId: string,
+    payload: { draft_text: string; status?: 'draft' | 'under_review' }
+  ): Promise<BackendSection79Notice> {
+    const res = await fetch(`${API_BASE}/notices/${noticeId}`, {
+      method: 'PUT',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return handleJson<BackendSection79Notice>(res);
+  },
+
   async downloadNotice(noticeId: string, fmt: 'pdf' | 'docx'): Promise<void> {
     const res = await fetch(`${API_BASE}/notices/${noticeId}/download?fmt=${fmt}`, {
       headers: authHeaders(),
@@ -813,8 +827,17 @@ export const apiClient = {
 
   async submitAdminDecision(
     complaintId: string,
-    payload: { decision: 'approve_release' | 'send_back'; comment?: string }
-  ): Promise<{ complaint_id: string; admin_review_status: string; approved_notice_id?: string | null }> {
+    payload: {
+      decision: 'approve_release' | 'send_back';
+      comment?: string;
+      statutory_grounds?: string;
+      recipient_name?: string;
+    }
+  ): Promise<{
+    complaint_id: string;
+    admin_review_status: string;
+    generated_notice_id?: string | null;
+  }> {
     const res = await fetch(`${API_BASE}/complaints/${complaintId}/admin-decision`, {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
