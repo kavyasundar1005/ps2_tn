@@ -1,16 +1,20 @@
 from datetime import datetime, timezone
+import csv
 import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
-from sqlalchemy import func, select
+from fastapi.responses import FileResponse, Response
+from openpyxl import Workbook
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.auth import (
     create_access_token,
     get_current_user,
+    hash_password,
     require_roles,
     verify_password,
 )
@@ -20,6 +24,7 @@ from app.core.logging import logger
 from app.models.models import (
     AuditLog,
     BlacklistLookup,
+    BlacklistSource,
     Complaint,
     ComplaintIndicator,
     ComplaintTransaction,
@@ -34,6 +39,7 @@ from app.models.models import (
     PaymentAssessment,
     RiskAssessment,
     RiskRuleConfig,
+    Role,
     Section79Notice,
     UploadBatch,
     User,
@@ -41,9 +47,15 @@ from app.models.models import (
     WebsiteInspection,
 )
 from app.schemas.schemas import (
+    AdminDecisionRequest,
     AlertResolveRequest,
+    AuditLogOut,
     BlacklistLookupOut,
+    BlacklistSourceCreate,
+    BlacklistSourceOut,
     ComplaintDetailOut,
+    ComplaintIndicatorCreate,
+    ComplaintIndicatorPatch,
     ComplaintSummaryOut,
     DashboardSummaryOut,
     DomainEnrichRequest,
@@ -61,6 +73,7 @@ from app.schemas.schemas import (
     PaymentAssessmentOut,
     ReportCreateRequest,
     RiskAssessmentOut,
+    RiskFlagDecisionsUpdate,
     RiskRuleConfigOut,
     RiskRuleConfigUpdate,
     Section79NoticeCreate,
@@ -69,6 +82,8 @@ from app.schemas.schemas import (
     TransactionCreate,
     TransactionOut,
     UploadBatchOut,
+    UserCreateRequest,
+    UserListItemOut,
     UserProfileOut,
     VerificationCreate,
     VerificationOut,
@@ -86,7 +101,7 @@ from app.services.inspector import inspect_website_for_complaint
 from app.services.monitoring import run_monitoring_check
 from app.services.notices import approve_section_79_notice, generate_section_79_draft
 from app.services.orchestrator import run_investigation_orchestrator
-from app.services.reports import generate_consolidated_report
+from app.services.reports import build_linked_case_pdf_bytes, generate_consolidated_report
 from app.services.risk_config import DEFAULT_FRAUD_CATEGORIES, get_active_risk_config
 
 router = APIRouter(prefix="/api/v1", tags=["cyber-patrol"])
@@ -135,8 +150,70 @@ def _resolve_local_intel(db: Session, indicator: ExtractedIndicator):
     )
 
 
+_EXTRACTION_BUCKETS = (
+    "websites_urls",
+    "domain_names",
+    "social_media_links",
+    "instagram_handles",
+    "facebook_profiles",
+    "telegram_refs",
+    "whatsapp_refs",
+    "email_addresses",
+    "phone_numbers",
+    "payment_identifiers",
+    "other_identifiers",
+)
+
+
+def _categorize_indicator_bucket(ind: ExtractedIndicator) -> str:
+    t = (ind.indicator_type or "").lower()
+    st = (ind.sub_type or "").lower()
+    if t == "url":
+        return "websites_urls"
+    if t == "domain":
+        return "domain_names"
+    if t == "social_media":
+        if "instagram" in st or st == "handle":
+            return "instagram_handles"
+        if "facebook" in st:
+            return "facebook_profiles"
+        return "social_media_links"
+    if t == "telegram":
+        return "telegram_refs"
+    if t == "whatsapp":
+        return "whatsapp_refs"
+    if t == "email":
+        return "email_addresses"
+    if t == "phone":
+        return "phone_numbers"
+    if t in ("upi", "payment_link", "crypto_wallet", "bank_account", "ifsc"):
+        return "payment_identifiers"
+    return "other_identifiers"
+
+
+def _serialize_upload_batch(db: Session, batch: UploadBatch) -> UploadBatchOut:
+    counts = {k: 0 for k in _EXTRACTION_BUCKETS}
+    links = db.scalars(
+        select(ComplaintIndicator)
+        .join(Complaint, Complaint.id == ComplaintIndicator.complaint_id)
+        .options(joinedload(ComplaintIndicator.indicator))
+        .where(Complaint.upload_batch_id == batch.id)
+    ).all()
+    seen_per_bucket: dict[str, set[str]] = {k: set() for k in _EXTRACTION_BUCKETS}
+    for link in links:
+        bkt = _categorize_indicator_bucket(link.indicator)
+        if link.indicator.normalized_value not in seen_per_bucket[bkt]:
+            seen_per_bucket[bkt].add(link.indicator.normalized_value)
+            counts[bkt] += 1
+    out = UploadBatchOut.model_validate(batch)
+    out.extraction_counts = counts
+    return out
+
+
 def _build_complaint_summary(
-    cmp: Complaint, corr_count: int
+    cmp: Complaint,
+    corr_count: int,
+    latest_risk: Optional[RiskAssessment] = None,
 ) -> ComplaintSummaryOut:
     ind_count = len(cmp.indicator_links)
     latest_ver = (
@@ -144,6 +221,18 @@ def _build_complaint_summary(
         if cmp.verifications
         else None
     )
+    primary_ind: Optional[str] = None
+    for pref in ("domain", "url", "upi", "payment_link", "phone", "telegram", "social_media"):
+        match = next(
+            (lnk.indicator.normalized_value for lnk in cmp.indicator_links if lnk.indicator and lnk.indicator.indicator_type == pref),
+            None,
+        )
+        if match:
+            primary_ind = match
+            break
+    if not primary_ind and cmp.indicator_links and cmp.indicator_links[0].indicator:
+        primary_ind = cmp.indicator_links[0].indicator.normalized_value
+
     return ComplaintSummaryOut(
         id=cmp.id,
         ncrp_ack_no=cmp.ncrp_ack_no,
@@ -154,6 +243,16 @@ def _build_complaint_summary(
         amount_lost_inr=float(cmp.amount_lost_inr) if cmp.amount_lost_inr is not None else None,
         narrative_text=cmp.narrative_text,
         processing_status=cmp.processing_status,
+        admin_review_status=cmp.admin_review_status,
+        admin_comment=cmp.admin_comment,
+        admin_reviewed_by=cmp.admin_reviewed_by,
+        admin_reviewed_at=cmp.admin_reviewed_at,
+        primary_indicator=primary_ind,
+        looks_like_domain=None,
+        seen_before=corr_count > 0,
+        risk_level=latest_risk.risk_level if latest_risk else None,
+        overall_score=latest_risk.overall_score if latest_risk else None,
+        fraud_type=latest_risk.fraud_type if latest_risk else None,
         indicator_count=ind_count,
         correlation_count=corr_count,
         latest_verification=VerificationOut.model_validate(latest_ver) if latest_ver else None,
@@ -218,6 +317,83 @@ def get_dashboard_summary(
     batches = db.scalar(select(func.count(UploadBatch.id))) or 0
     indicators = db.scalar(select(func.count(ExtractedIndicator.id))) or 0
 
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    new_today = db.scalar(
+        select(func.count(Complaint.id)).where(Complaint.created_at >= today_start)
+    ) or 0
+    sent_back = db.scalar(
+        select(func.count(Complaint.id)).where(Complaint.admin_review_status == "sent_back")
+    ) or 0
+    waiting_admin = db.scalar(
+        select(func.count(Complaint.id)).where(Complaint.admin_review_status == "waiting_for_admin")
+    ) or 0
+    website_changes = db.scalar(
+        select(func.count(MonitoringAlert.id)).where(MonitoringAlert.status == "open")
+    ) or 0
+
+    all_complaints = db.scalars(select(Complaint)).all()
+    all_risks = db.scalars(select(RiskAssessment).order_by(RiskAssessment.assessed_at.desc())).all()
+    latest_risk_by_cmp: dict[str, RiskAssessment] = {}
+    for r in all_risks:
+        if r.complaint_id not in latest_risk_by_cmp:
+            latest_risk_by_cmp[r.complaint_id] = r
+
+    risk_buckets = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
+    cat_counts: dict[str, int] = {}
+    for c in all_complaints:
+        if c.processing_status not in ("verified", "closed"):
+            ra = latest_risk_by_cmp.get(c.id)
+            lvl = (ra.risk_level or "").lower() if ra else ""
+            if lvl == "critical":
+                risk_buckets["Critical"] += 1
+            elif lvl == "high":
+                risk_buckets["High"] += 1
+            elif lvl == "medium":
+                risk_buckets["Medium"] += 1
+            elif lvl == "low":
+                risk_buckets["Low"] += 1
+        cat = c.reported_category or (latest_risk_by_cmp[c.id].fraud_type if c.id in latest_risk_by_cmp else None) or "Uncategorised"
+        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+
+    today_by_type = [
+        {"category": k, "count": v}
+        for k, v in sorted(cat_counts.items(), key=lambda x: x[1], reverse=True)[:8]
+    ]
+
+    all_inds = db.scalars(select(ExtractedIndicator)).all()
+    items_breakdown = {"phone_numbers": 0, "websites": 0, "payment_ids": 0, "social_handles": 0}
+    for ind in all_inds:
+        if ind.indicator_type == "phone":
+            items_breakdown["phone_numbers"] += 1
+        elif ind.indicator_type in ("url", "domain"):
+            items_breakdown["websites"] += 1
+        elif ind.indicator_type in ("upi", "payment_link", "crypto_wallet", "bank_account", "ifsc"):
+            items_breakdown["payment_ids"] += 1
+        elif ind.indicator_type in ("social_media", "telegram", "whatsapp"):
+            items_breakdown["social_handles"] += 1
+
+    # Repeated indicators across >=2 complaints
+    rep_rows = db.execute(
+        select(
+            ExtractedIndicator.indicator_type,
+            ExtractedIndicator.normalized_value,
+            func.count(func.distinct(ComplaintIndicator.complaint_id)).label("cnt"),
+        )
+        .join(ComplaintIndicator, ComplaintIndicator.indicator_id == ExtractedIndicator.id)
+        .group_by(ExtractedIndicator.id)
+        .having(func.count(func.distinct(ComplaintIndicator.complaint_id)) >= 2)
+        .order_by(func.count(func.distinct(ComplaintIndicator.complaint_id)).desc())
+        .limit(8)
+    ).all()
+    repeated_list = [
+        {"item": row[0], "value": row[1], "seen_in": row[2]}
+        for row in rep_rows
+    ]
+
+    latest_alerts_rows = db.scalars(
+        select(MonitoringAlert).order_by(MonitoringAlert.created_at.desc()).limit(5)
+    ).all()
+
     return DashboardSummaryOut(
         total_complaints=total,
         investigations_in_progress=in_progress,
@@ -225,6 +401,18 @@ def get_dashboard_summary(
         verified_count=verified,
         total_upload_batches=batches,
         total_indicators_extracted=indicators,
+        new_complaints_today=new_today,
+        websites_and_ids_found=indicators,
+        seen_before_count=len(repeated_list),
+        cases_to_check=awaiting + in_progress,
+        sent_back_by_admin=sent_back,
+        waiting_for_admin=waiting_admin,
+        website_changes=website_changes,
+        open_cases_by_risk=risk_buckets,
+        today_by_type=today_by_type,
+        items_found_breakdown=items_breakdown,
+        repeated_across_complaints=repeated_list,
+        latest_alerts=[MonitoringAlertOut.model_validate(a) for a in latest_alerts_rows],
     )
 
 
@@ -255,7 +443,7 @@ async def upload_ncrp_file(
             uploaded_by_name=current_user.full_name,
             custom_mapping=parsed_mapping,
         )
-        return UploadBatchOut.model_validate(batch)
+        return _serialize_upload_batch(db, batch)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -270,7 +458,7 @@ def list_uploads(
     db: Session = Depends(get_db),
 ):
     batches = db.scalars(select(UploadBatch).order_by(UploadBatch.created_at.desc())).all()
-    return [UploadBatchOut.model_validate(b) for b in batches]
+    return [_serialize_upload_batch(db, b) for b in batches]
 
 
 @router.get("/uploads/{batch_id}", response_model=UploadBatchOut)
@@ -282,7 +470,7 @@ def get_upload_detail(
     batch = db.get(UploadBatch, batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="Upload batch not found.")
-    return UploadBatchOut.model_validate(batch)
+    return _serialize_upload_batch(db, batch)
 
 
 @router.get("/uploads/{batch_id}/verify-integrity")
@@ -321,13 +509,21 @@ def list_complaints(
     complaints = db.scalars(
         select(Complaint)
         .options(
-            joinedload(Complaint.indicator_links),
+            joinedload(Complaint.indicator_links).joinedload(ComplaintIndicator.indicator),
             joinedload(Complaint.verifications),
         )
         .order_by(Complaint.created_at.desc())
     ).unique().all()
     corr_counts = compute_correlation_counts(db, [c.id for c in complaints])
-    return [_build_complaint_summary(cmp, corr_counts.get(cmp.id, 0)) for cmp in complaints]
+    risk_rows = db.scalars(select(RiskAssessment).order_by(RiskAssessment.assessed_at.desc())).all()
+    latest_risk_map: dict[str, RiskAssessment] = {}
+    for r in risk_rows:
+        if r.complaint_id not in latest_risk_map:
+            latest_risk_map[r.complaint_id] = r
+    return [
+        _build_complaint_summary(cmp, corr_counts.get(cmp.id, 0), latest_risk_map.get(cmp.id))
+        for cmp in complaints
+    ]
 
 
 @router.get("/complaints/{complaint_id}", response_model=ComplaintDetailOut)
@@ -353,6 +549,7 @@ def get_complaint_detail(
         indicators.append(
             ExtractedIndicatorOut(
                 id=link.indicator.id,
+                link_id=link.id,
                 indicator_type=link.indicator.indicator_type,
                 sub_type=link.indicator.sub_type,
                 raw_value=link.raw_matched_value,
@@ -360,6 +557,7 @@ def get_complaint_detail(
                 source_field=link.source_field,
                 source_text_excerpt=link.source_text_excerpt,
                 extraction_method=link.extraction_method,
+                officer_status=link.officer_status,
                 validation_status=link.indicator.validation_status,
                 confidence=link.indicator.confidence,
                 local_intel_status=status_val,
@@ -462,7 +660,20 @@ def get_complaint_detail(
         .order_by(MonitoringRecord.created_at.desc())
     ).all()
 
-    summary = _build_complaint_summary(cmp, len(correlations))
+    notice_ids = [n.id for n in notice_rows]
+    audit_rows = db.scalars(
+        select(AuditLog)
+        .where(
+            or_(
+                AuditLog.entity_id == cmp.id,
+                AuditLog.entity_id.in_(notice_ids) if notice_ids else False,
+            )
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(50)
+    ).all()
+
+    summary = _build_complaint_summary(cmp, len(correlations), risk_rows[0] if risk_rows else None)
     return ComplaintDetailOut(
         **summary.model_dump(),
         crime_additional_info=cmp.crime_additional_info,
@@ -482,6 +693,7 @@ def get_complaint_detail(
         risk_assessment_history=[RiskAssessmentOut.model_validate(r) for r in risk_rows],
         notices=[Section79NoticeOut.model_validate(n) for n in notice_rows],
         monitoring_records=[MonitoringRecordOut.model_validate(m) for m in mon_rows],
+        case_history=[AuditLogOut.model_validate(a) for a in audit_rows],
     )
 
 
@@ -523,6 +735,10 @@ def verify_complaint(
         cmp.processing_status = "processing"
     elif payload.decision == "false_positive":
         cmp.processing_status = "closed"
+        cmp.admin_review_status = None
+    elif payload.submit_to_admin:
+        cmp.processing_status = "ready_for_review"
+        cmp.admin_review_status = "waiting_for_admin"
     else:
         cmp.processing_status = "verified"
 
@@ -741,6 +957,8 @@ def update_risk_configuration(
         overall_weights=payload.overall_weights,
         thresholds=payload.thresholds,
         fraud_categories=payload.fraud_categories or DEFAULT_FRAUD_CATEGORIES,
+        warning_sign_points=payload.warning_sign_points,
+        payment_indicators=payload.payment_indicators,
     )
     db.add(new_cfg)
     db.add(
@@ -788,7 +1006,7 @@ def create_section79_draft(
 @router.post("/notices/{notice_id}/approve", response_model=Section79NoticeOut)
 def approve_notice(
     notice_id: str,
-    current_user: User = Depends(require_roles("officer", "admin")),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
     notice = db.get(Section79Notice, notice_id)
@@ -923,6 +1141,43 @@ def download_report(
     )
     db.commit()
     return FileResponse(path=str(rep_path), filename=rep_path.name)
+
+
+@router.get("/complaints/{complaint_id}/linked-case-report")
+def get_linked_case_report_pdf(
+    complaint_id: str,
+    indicator: Optional[str] = Query(default=None),
+    match_type: Optional[str] = Query(default=None),
+    evidence_note: Optional[str] = Query(default=None),
+    current_user: User = Depends(require_roles("officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    cmp = db.get(Complaint, complaint_id)
+    if not cmp:
+        raise HTTPException(status_code=404, detail="Linked complaint record not found.")
+    pdf_bytes = build_linked_case_pdf_bytes(
+        db=db,
+        complaint=cmp,
+        actor_name=current_user.full_name,
+        indicator=indicator,
+        match_type=match_type,
+        evidence_note=evidence_note,
+    )
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="linked_case_report_viewed",
+            entity_type="complaint",
+            entity_id=cmp.id,
+            details={"indicator": indicator, "match_type": match_type},
+        )
+    )
+    db.commit()
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="linked_case_{cmp.ncrp_ack_no}.pdf"'},
+    )
 
 
 # --- Phase 5: Periodic Monitoring & Alerts ---
@@ -1066,6 +1321,411 @@ def acknowledge_monitoring_alert(
     return MonitoringAlertOut.model_validate(al)
 
 
+# --- Indicator Verification & Manual Addition ---
+@router.patch("/complaints/{complaint_id}/indicators/{link_id}")
+def update_complaint_indicator(
+    complaint_id: str,
+    link_id: str,
+    payload: ComplaintIndicatorPatch,
+    current_user: User = Depends(require_roles("officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    link = db.scalar(
+        select(ComplaintIndicator)
+        .options(joinedload(ComplaintIndicator.indicator))
+        .where(ComplaintIndicator.id == link_id, ComplaintIndicator.complaint_id == complaint_id)
+    )
+    if not link:
+        raise HTTPException(status_code=404, detail="Complaint indicator link not found.")
+    if payload.officer_status is not None:
+        link.officer_status = payload.officer_status
+    if payload.corrected_value is not None and payload.corrected_value.strip():
+        new_val = payload.corrected_value.strip()
+        norm_val = new_val.lower()
+        existing_ind = db.scalar(
+            select(ExtractedIndicator).where(
+                ExtractedIndicator.indicator_type == link.indicator.indicator_type,
+                ExtractedIndicator.normalized_value == norm_val,
+            )
+        )
+        if not existing_ind:
+            existing_ind = ExtractedIndicator(
+                indicator_type=link.indicator.indicator_type,
+                sub_type=link.indicator.sub_type,
+                raw_value=new_val,
+                normalized_value=norm_val,
+                validation_status="valid",
+                confidence=1.0,
+            )
+            db.add(existing_ind)
+            db.flush()
+        link.indicator_id = existing_ind.id
+        link.raw_matched_value = new_val
+        link.officer_status = "confirmed"
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="indicator_updated",
+            entity_type="complaint",
+            entity_id=complaint_id,
+            details={"link_id": link_id, "officer_status": link.officer_status},
+        )
+    )
+    db.commit()
+    return {"id": link.id, "officer_status": link.officer_status}
+
+
+@router.post("/complaints/{complaint_id}/indicators", status_code=201)
+def add_complaint_indicator(
+    complaint_id: str,
+    payload: ComplaintIndicatorCreate,
+    current_user: User = Depends(require_roles("officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    cmp = db.get(Complaint, complaint_id)
+    if not cmp:
+        raise HTTPException(status_code=404, detail="Complaint not found.")
+    raw_val = payload.value.strip()
+    norm_val = raw_val.lower()
+    ind = db.scalar(
+        select(ExtractedIndicator).where(
+            ExtractedIndicator.indicator_type == payload.indicator_type,
+            ExtractedIndicator.normalized_value == norm_val,
+        )
+    )
+    if not ind:
+        ind = ExtractedIndicator(
+            indicator_type=payload.indicator_type,
+            sub_type=payload.indicator_type,
+            raw_value=raw_val,
+            normalized_value=norm_val,
+            validation_status="valid",
+            confidence=1.0,
+        )
+        db.add(ind)
+        db.flush()
+
+    existing_link = db.scalar(
+        select(ComplaintIndicator).where(
+            ComplaintIndicator.complaint_id == cmp.id,
+            ComplaintIndicator.indicator_id == ind.id,
+            ComplaintIndicator.source_field == payload.source_field,
+        )
+    )
+    if existing_link:
+        existing_link.officer_status = "added_manually"
+        db.commit()
+        return {"link_id": existing_link.id, "indicator_id": ind.id}
+
+    link = ComplaintIndicator(
+        complaint_id=cmp.id,
+        indicator_id=ind.id,
+        source_field=payload.source_field,
+        source_text_excerpt=f"Manually added by {current_user.full_name}",
+        raw_matched_value=raw_val,
+        extraction_method="officer_manual",
+        officer_status="added_manually",
+    )
+    db.add(link)
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="indicator_added_manually",
+            entity_type="complaint",
+            entity_id=cmp.id,
+            details={"indicator_type": payload.indicator_type, "value": raw_val},
+        )
+    )
+    db.commit()
+    db.refresh(link)
+    return {"link_id": link.id, "indicator_id": ind.id}
+
+
+# --- Risk Flag Officer Agreement ---
+@router.patch("/complaints/{complaint_id}/risk-flags")
+def update_risk_flag_decisions(
+    complaint_id: str,
+    payload: RiskFlagDecisionsUpdate,
+    current_user: User = Depends(require_roles("officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    ra = db.scalar(
+        select(RiskAssessment)
+        .where(RiskAssessment.complaint_id == complaint_id)
+        .order_by(RiskAssessment.assessed_at.desc())
+    )
+    if not ra:
+        raise HTTPException(status_code=404, detail="No risk assessment found for this complaint.")
+    ra.officer_flag_decisions = payload.decisions
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="risk_flags_reviewed",
+            entity_type="complaint",
+            entity_id=complaint_id,
+            details={"decisions": payload.decisions},
+        )
+    )
+    db.commit()
+    return {"risk_assessment_id": ra.id, "officer_flag_decisions": ra.officer_flag_decisions}
+
+
+# --- Admin Approval / Send-Back Decision (Admin Only) ---
+@router.post("/complaints/{complaint_id}/admin-decision")
+def admin_case_decision(
+    complaint_id: str,
+    payload: AdminDecisionRequest,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    cmp = db.get(Complaint, complaint_id)
+    if not cmp:
+        raise HTTPException(status_code=404, detail="Complaint not found.")
+
+    if payload.decision == "send_back":
+        if not payload.comment or not payload.comment.strip():
+            raise HTTPException(status_code=400, detail="A comment is required when sending a case back to the investigator.")
+        cmp.admin_review_status = "sent_back"
+        cmp.admin_comment = payload.comment.strip()
+        cmp.admin_reviewed_by = current_user.full_name
+        cmp.admin_reviewed_at = datetime.now(timezone.utc)
+        cmp.processing_status = "ready_for_review"
+        db.add(
+            AuditLog(
+                actor_name=current_user.full_name,
+                action="admin_sent_back_case",
+                entity_type="complaint",
+                entity_id=cmp.id,
+                details={"comment": cmp.admin_comment},
+            )
+        )
+        db.commit()
+        return {"complaint_id": cmp.id, "admin_review_status": cmp.admin_review_status, "admin_comment": cmp.admin_comment}
+
+    # approve_release
+    cmp.admin_review_status = "approved"
+    cmp.admin_comment = payload.comment.strip() if payload.comment else None
+    cmp.admin_reviewed_by = current_user.full_name
+    cmp.admin_reviewed_at = datetime.now(timezone.utc)
+    cmp.processing_status = "verified"
+
+    latest_notice = db.scalar(
+        select(Section79Notice)
+        .where(Section79Notice.complaint_id == cmp.id)
+        .order_by(Section79Notice.version_number.desc())
+    )
+    approved_notice_id = None
+    if latest_notice and latest_notice.status != "officer_approved":
+        approve_section_79_notice(db, latest_notice, current_user.id, current_user.full_name)
+        approved_notice_id = latest_notice.id
+
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="admin_approved_case",
+            entity_type="complaint",
+            entity_id=cmp.id,
+            details={"approved_notice_id": approved_notice_id, "comment": cmp.admin_comment},
+        )
+    )
+    db.commit()
+    return {
+        "complaint_id": cmp.id,
+        "admin_review_status": cmp.admin_review_status,
+        "approved_notice_id": approved_notice_id,
+    }
+
+
+# --- Blacklist Sources (Admin Settings) ---
+@router.get("/blacklist-sources", response_model=List[BlacklistSourceOut])
+def list_blacklist_sources(
+    _user: User = Depends(require_roles("viewer", "officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    rows = db.scalars(select(BlacklistSource).order_by(BlacklistSource.created_at.desc())).all()
+    return [BlacklistSourceOut.model_validate(r) for r in rows]
+
+
+@router.post("/blacklist-sources", response_model=BlacklistSourceOut, status_code=201)
+def create_blacklist_source(
+    payload: BlacklistSourceCreate,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    existing = db.scalar(select(BlacklistSource).where(BlacklistSource.name == payload.name.strip()))
+    if existing:
+        raise HTTPException(status_code=400, detail="Blacklist source with this name already exists.")
+    src = BlacklistSource(
+        name=payload.name.strip(),
+        source_type=payload.source_type,
+        api_url=payload.api_url.strip() if payload.api_url else None,
+        is_enabled=payload.is_enabled,
+        requires_key=payload.requires_key,
+    )
+    db.add(src)
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="blacklist_source_added",
+            entity_type="blacklist_source",
+            entity_id=src.name,
+            details={"source_type": src.source_type},
+        )
+    )
+    db.commit()
+    db.refresh(src)
+    return BlacklistSourceOut.model_validate(src)
+
+
+@router.patch("/blacklist-sources/{source_id}", response_model=BlacklistSourceOut)
+def toggle_blacklist_source(
+    source_id: str,
+    is_enabled: bool = Query(...),
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    src = db.get(BlacklistSource, source_id)
+    if not src:
+        raise HTTPException(status_code=404, detail="Blacklist source not found.")
+    src.is_enabled = is_enabled
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="blacklist_source_toggled",
+            entity_type="blacklist_source",
+            entity_id=src.id,
+            details={"name": src.name, "is_enabled": is_enabled},
+        )
+    )
+    db.commit()
+    db.refresh(src)
+    return BlacklistSourceOut.model_validate(src)
+
+
+# --- User Management & Audit Logs (Admin Only) ---
+@router.get("/users", response_model=List[UserListItemOut])
+def list_users(
+    _user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    users = db.scalars(select(User).options(joinedload(User.role)).order_by(User.created_at.desc())).all()
+    return [
+        UserListItemOut(
+            id=u.id,
+            email=u.email,
+            full_name=u.full_name,
+            designation=u.designation,
+            role=u.role.name,
+            is_active=u.is_active,
+            created_at=u.created_at,
+        )
+        for u in users
+    ]
+
+
+@router.post("/users", response_model=UserListItemOut, status_code=201)
+def create_user(
+    payload: UserCreateRequest,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    email_norm = payload.email.strip().lower()
+    if db.scalar(select(User).where(User.email == email_norm)):
+        raise HTTPException(status_code=400, detail="User with this email already exists.")
+    role_obj = db.scalar(select(Role).where(Role.name == payload.role))
+    if not role_obj:
+        role_obj = Role(name=payload.role, description=f"{payload.role.title()} role")
+        db.add(role_obj)
+        db.flush()
+    user = User(
+        email=email_norm,
+        password_hash=hash_password(payload.password),
+        full_name=payload.full_name.strip(),
+        designation=payload.designation.strip() if payload.designation else None,
+        role_id=role_obj.id,
+        is_active=True,
+    )
+    db.add(user)
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="user_created",
+            entity_type="user",
+            entity_id=email_norm,
+            details={"role": payload.role, "full_name": user.full_name},
+        )
+    )
+    db.commit()
+    db.refresh(user)
+    return UserListItemOut(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        designation=user.designation,
+        role=role_obj.name,
+        is_active=user.is_active,
+        created_at=user.created_at,
+    )
+
+
+@router.get("/audit-logs", response_model=List[AuditLogOut])
+def list_audit_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    _user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    rows = db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)).all()
+    return [AuditLogOut.model_validate(r) for r in rows]
+
+
+# --- Watch List Export ---
+@router.get("/monitoring/export")
+def export_monitoring_records(
+    fmt: str = Query(default="csv", pattern="^(csv|xlsx)$"),
+    _user: User = Depends(require_roles("viewer", "officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    rows = db.scalars(select(MonitoringRecord).order_by(MonitoringRecord.created_at.desc())).all()
+    headers = ["ID", "Complaint ID", "Domain", "Target URL", "Frequency (Hours)", "Active", "Last Status", "Last Checked", "Created By"]
+    data_rows = [
+        [
+            r.id,
+            r.complaint_id,
+            r.domain_name or "",
+            r.target_url or "",
+            r.frequency_hours,
+            "Yes" if r.is_active else "No",
+            r.last_status or "not_checked",
+            r.last_checked_at.isoformat() if r.last_checked_at else "",
+            r.created_by_name or "",
+        ]
+        for r in rows
+    ]
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        writer.writerows(data_rows)
+        return Response(
+            content=buf.getvalue().encode("utf-8"),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=watch_list.csv"},
+        )
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Watch List"
+    ws.append(headers)
+    for row in data_rows:
+        ws.append(row)
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    return Response(
+        content=out_buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=watch_list.xlsx"},
+    )
+
+
 @router.post("/monitoring/alerts/{alert_id}/resolve", response_model=MonitoringAlertOut)
 def resolve_monitoring_alert(
     alert_id: str,
@@ -1094,3 +1754,408 @@ def resolve_monitoring_alert(
     db.commit()
     db.refresh(al)
     return MonitoringAlertOut.model_validate(al)
+
+
+# --- Indicator Verification & Manual Addition ---
+@router.patch("/complaints/{complaint_id}/indicators/{link_id}")
+def update_complaint_indicator(
+    complaint_id: str,
+    link_id: str,
+    payload: ComplaintIndicatorPatch,
+    current_user: User = Depends(require_roles("officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    link = db.scalar(
+        select(ComplaintIndicator)
+        .options(joinedload(ComplaintIndicator.indicator))
+        .where(ComplaintIndicator.id == link_id, ComplaintIndicator.complaint_id == complaint_id)
+    )
+    if not link:
+        raise HTTPException(status_code=404, detail="Complaint indicator link not found.")
+    if payload.officer_status is not None:
+        link.officer_status = payload.officer_status
+    if payload.corrected_value is not None and payload.corrected_value.strip():
+        new_val = payload.corrected_value.strip()
+        norm_val = new_val.lower()
+        existing_ind = db.scalar(
+            select(ExtractedIndicator).where(
+                ExtractedIndicator.indicator_type == link.indicator.indicator_type,
+                ExtractedIndicator.normalized_value == norm_val,
+            )
+        )
+        if not existing_ind:
+            existing_ind = ExtractedIndicator(
+                indicator_type=link.indicator.indicator_type,
+                sub_type=link.indicator.sub_type,
+                raw_value=new_val,
+                normalized_value=norm_val,
+                validation_status="valid",
+                confidence=1.0,
+            )
+            db.add(existing_ind)
+            db.flush()
+        link.indicator_id = existing_ind.id
+        link.raw_matched_value = new_val
+        link.officer_status = "confirmed"
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="indicator_updated",
+            entity_type="complaint",
+            entity_id=complaint_id,
+            details={"link_id": link_id, "officer_status": link.officer_status},
+        )
+    )
+    db.commit()
+    return {"id": link.id, "officer_status": link.officer_status}
+
+
+@router.post("/complaints/{complaint_id}/indicators", status_code=201)
+def add_complaint_indicator(
+    complaint_id: str,
+    payload: ComplaintIndicatorCreate,
+    current_user: User = Depends(require_roles("officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    cmp = db.get(Complaint, complaint_id)
+    if not cmp:
+        raise HTTPException(status_code=404, detail="Complaint not found.")
+    raw_val = payload.value.strip()
+    norm_val = raw_val.lower()
+    ind = db.scalar(
+        select(ExtractedIndicator).where(
+            ExtractedIndicator.indicator_type == payload.indicator_type,
+            ExtractedIndicator.normalized_value == norm_val,
+        )
+    )
+    if not ind:
+        ind = ExtractedIndicator(
+            indicator_type=payload.indicator_type,
+            sub_type=payload.indicator_type,
+            raw_value=raw_val,
+            normalized_value=norm_val,
+            validation_status="valid",
+            confidence=1.0,
+        )
+        db.add(ind)
+        db.flush()
+
+    existing_link = db.scalar(
+        select(ComplaintIndicator).where(
+            ComplaintIndicator.complaint_id == cmp.id,
+            ComplaintIndicator.indicator_id == ind.id,
+            ComplaintIndicator.source_field == payload.source_field,
+        )
+    )
+    if existing_link:
+        existing_link.officer_status = "added_manually"
+        db.commit()
+        return {"link_id": existing_link.id, "indicator_id": ind.id}
+
+    link = ComplaintIndicator(
+        complaint_id=cmp.id,
+        indicator_id=ind.id,
+        source_field=payload.source_field,
+        source_text_excerpt=f"Manually added by {current_user.full_name}",
+        raw_matched_value=raw_val,
+        extraction_method="officer_manual",
+        officer_status="added_manually",
+    )
+    db.add(link)
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="indicator_added_manually",
+            entity_type="complaint",
+            entity_id=cmp.id,
+            details={"indicator_type": payload.indicator_type, "value": raw_val},
+        )
+    )
+    db.commit()
+    db.refresh(link)
+    return {"link_id": link.id, "indicator_id": ind.id}
+
+
+# --- Risk Flag Officer Agreement ---
+@router.patch("/complaints/{complaint_id}/risk-flags")
+def update_risk_flag_decisions(
+    complaint_id: str,
+    payload: RiskFlagDecisionsUpdate,
+    current_user: User = Depends(require_roles("officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    ra = db.scalar(
+        select(RiskAssessment)
+        .where(RiskAssessment.complaint_id == complaint_id)
+        .order_by(RiskAssessment.assessed_at.desc())
+    )
+    if not ra:
+        raise HTTPException(status_code=404, detail="No risk assessment found for this complaint.")
+    ra.officer_flag_decisions = payload.decisions
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="risk_flags_reviewed",
+            entity_type="complaint",
+            entity_id=complaint_id,
+            details={"decisions": payload.decisions},
+        )
+    )
+    db.commit()
+    return {"risk_assessment_id": ra.id, "officer_flag_decisions": ra.officer_flag_decisions}
+
+
+# --- Admin Approval / Send-Back Decision (Admin Only) ---
+@router.post("/complaints/{complaint_id}/admin-decision")
+def admin_case_decision(
+    complaint_id: str,
+    payload: AdminDecisionRequest,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    cmp = db.get(Complaint, complaint_id)
+    if not cmp:
+        raise HTTPException(status_code=404, detail="Complaint not found.")
+
+    if payload.decision == "send_back":
+        if not payload.comment or not payload.comment.strip():
+            raise HTTPException(status_code=400, detail="A comment is required when sending a case back to the investigator.")
+        cmp.admin_review_status = "sent_back"
+        cmp.admin_comment = payload.comment.strip()
+        cmp.admin_reviewed_by = current_user.full_name
+        cmp.admin_reviewed_at = datetime.now(timezone.utc)
+        cmp.processing_status = "ready_for_review"
+        db.add(
+            AuditLog(
+                actor_name=current_user.full_name,
+                action="admin_sent_back_case",
+                entity_type="complaint",
+                entity_id=cmp.id,
+                details={"comment": cmp.admin_comment},
+            )
+        )
+        db.commit()
+        return {"complaint_id": cmp.id, "admin_review_status": cmp.admin_review_status, "admin_comment": cmp.admin_comment}
+
+    # approve_release
+    cmp.admin_review_status = "approved"
+    cmp.admin_comment = payload.comment.strip() if payload.comment else None
+    cmp.admin_reviewed_by = current_user.full_name
+    cmp.admin_reviewed_at = datetime.now(timezone.utc)
+    cmp.processing_status = "verified"
+
+    latest_notice = db.scalar(
+        select(Section79Notice)
+        .where(Section79Notice.complaint_id == cmp.id)
+        .order_by(Section79Notice.version_number.desc())
+    )
+    approved_notice_id = None
+    if latest_notice and latest_notice.status != "officer_approved":
+        approve_section_79_notice(db, latest_notice, current_user.id, current_user.full_name)
+        approved_notice_id = latest_notice.id
+
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="admin_approved_case",
+            entity_type="complaint",
+            entity_id=cmp.id,
+            details={"approved_notice_id": approved_notice_id, "comment": cmp.admin_comment},
+        )
+    )
+    db.commit()
+    return {
+        "complaint_id": cmp.id,
+        "admin_review_status": cmp.admin_review_status,
+        "approved_notice_id": approved_notice_id,
+    }
+
+
+# --- Blacklist Sources (Admin Settings) ---
+@router.get("/blacklist-sources", response_model=List[BlacklistSourceOut])
+def list_blacklist_sources(
+    _user: User = Depends(require_roles("viewer", "officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    rows = db.scalars(select(BlacklistSource).order_by(BlacklistSource.created_at.desc())).all()
+    return [BlacklistSourceOut.model_validate(r) for r in rows]
+
+
+@router.post("/blacklist-sources", response_model=BlacklistSourceOut, status_code=201)
+def create_blacklist_source(
+    payload: BlacklistSourceCreate,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    existing = db.scalar(select(BlacklistSource).where(BlacklistSource.name == payload.name.strip()))
+    if existing:
+        raise HTTPException(status_code=400, detail="Blacklist source with this name already exists.")
+    src = BlacklistSource(
+        name=payload.name.strip(),
+        source_type=payload.source_type,
+        api_url=payload.api_url.strip() if payload.api_url else None,
+        is_enabled=payload.is_enabled,
+        requires_key=payload.requires_key,
+    )
+    db.add(src)
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="blacklist_source_added",
+            entity_type="blacklist_source",
+            entity_id=src.name,
+            details={"source_type": src.source_type},
+        )
+    )
+    db.commit()
+    db.refresh(src)
+    return BlacklistSourceOut.model_validate(src)
+
+
+@router.patch("/blacklist-sources/{source_id}", response_model=BlacklistSourceOut)
+def toggle_blacklist_source(
+    source_id: str,
+    is_enabled: bool = Query(...),
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    src = db.get(BlacklistSource, source_id)
+    if not src:
+        raise HTTPException(status_code=404, detail="Blacklist source not found.")
+    src.is_enabled = is_enabled
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="blacklist_source_toggled",
+            entity_type="blacklist_source",
+            entity_id=src.id,
+            details={"name": src.name, "is_enabled": is_enabled},
+        )
+    )
+    db.commit()
+    db.refresh(src)
+    return BlacklistSourceOut.model_validate(src)
+
+
+# --- User Management & Audit Logs (Admin Only) ---
+@router.get("/users", response_model=List[UserListItemOut])
+def list_users(
+    _user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    users = db.scalars(select(User).options(joinedload(User.role)).order_by(User.created_at.desc())).all()
+    return [
+        UserListItemOut(
+            id=u.id,
+            email=u.email,
+            full_name=u.full_name,
+            designation=u.designation,
+            role=u.role.name,
+            is_active=u.is_active,
+            created_at=u.created_at,
+        )
+        for u in users
+    ]
+
+
+@router.post("/users", response_model=UserListItemOut, status_code=201)
+def create_user(
+    payload: UserCreateRequest,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    email_norm = payload.email.strip().lower()
+    if db.scalar(select(User).where(User.email == email_norm)):
+        raise HTTPException(status_code=400, detail="User with this email already exists.")
+    role_obj = db.scalar(select(Role).where(Role.name == payload.role))
+    if not role_obj:
+        role_obj = Role(name=payload.role, description=f"{payload.role.title()} role")
+        db.add(role_obj)
+        db.flush()
+    user = User(
+        email=email_norm,
+        password_hash=hash_password(payload.password),
+        full_name=payload.full_name.strip(),
+        designation=payload.designation.strip() if payload.designation else None,
+        role_id=role_obj.id,
+        is_active=True,
+    )
+    db.add(user)
+    db.add(
+        AuditLog(
+            actor_name=current_user.full_name,
+            action="user_created",
+            entity_type="user",
+            entity_id=email_norm,
+            details={"role": payload.role, "full_name": user.full_name},
+        )
+    )
+    db.commit()
+    db.refresh(user)
+    return UserListItemOut(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        designation=user.designation,
+        role=role_obj.name,
+        is_active=user.is_active,
+        created_at=user.created_at,
+    )
+
+
+@router.get("/audit-logs", response_model=List[AuditLogOut])
+def list_audit_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    _user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    rows = db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)).all()
+    return [AuditLogOut.model_validate(r) for r in rows]
+
+
+# --- Watch List Export ---
+@router.get("/monitoring/export")
+def export_monitoring_records(
+    fmt: str = Query(default="csv", pattern="^(csv|xlsx)$"),
+    _user: User = Depends(require_roles("viewer", "officer", "admin")),
+    db: Session = Depends(get_db),
+):
+    rows = db.scalars(select(MonitoringRecord).order_by(MonitoringRecord.created_at.desc())).all()
+    headers = ["ID", "Complaint ID", "Domain", "Target URL", "Frequency (Hours)", "Active", "Last Status", "Last Checked", "Created By"]
+    data_rows = [
+        [
+            r.id,
+            r.complaint_id,
+            r.domain_name or "",
+            r.target_url or "",
+            r.frequency_hours,
+            "Yes" if r.is_active else "No",
+            r.last_status or "not_checked",
+            r.last_checked_at.isoformat() if r.last_checked_at else "",
+            r.created_by_name or "",
+        ]
+        for r in rows
+    ]
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        writer.writerows(data_rows)
+        return Response(
+            content=buf.getvalue().encode("utf-8"),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=watch_list.csv"},
+        )
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Watch List"
+    ws.append(headers)
+    for row in data_rows:
+        ws.append(row)
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    return Response(
+        content=out_buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=watch_list.xlsx"},
+    )

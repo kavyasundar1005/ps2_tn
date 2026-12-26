@@ -1,1631 +1,1800 @@
-import React, { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import React, { useCallback, useEffect, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
-  CheckCircle2,
-  ExternalLink,
+  FileText,
+  Play,
+  Plus,
+  Check,
+  X,
+  Edit3,
   Globe,
-  Link2,
+  Server,
+  CreditCard,
+  ShieldAlert,
+  Download,
+  RefreshCw,
+  AlertTriangle,
+  Eye,
+  Send,
+  Save,
 } from 'lucide-react';
-import { useAppState } from '../context/AppStateContext';
-import { FRAUD_CATEGORIES } from '../data/mockData';
-import { apiClient, type BackendComplaintDetail } from '../api/client';
 import {
-  InvestigationStatusBadge,
-  ProvenanceBadge,
-} from '../components/ui/Badges';
-import type { FraudCategoryCode, InvestigationStatus } from '../types/investigation';
+  apiClient,
+  type BackendComplaintDetail,
+  type BackendRiskRuleConfig,
+} from '../api/client';
+import { useAppState } from '../context/AppStateContext';
 
-const SECTIONS = [
-  { id: 'overview', num: 1, label: 'Overview & Narrative' },
-  { id: 'indicators', num: 2, label: 'Extracted Indicators' },
-  { id: 'website', num: 3, label: 'Website Inspection & Evidence' },
-  { id: 'domain', num: 4, label: 'Domain, Local Intel & Blacklist' },
-  { id: 'payment', num: 5, label: 'Payment Intelligence' },
-  { id: 'correlation', num: 6, label: 'Infrastructure & Correlation' },
-  { id: 'risk', num: 7, label: 'Explainable Risk & Red Flags' },
-  { id: 'verification', num: 8, label: 'Verification & Sec 79(3)(b)' },
-] as const;
+type StepKey = 'complaint' | 'website' | 'who' | 'money' | 'risk' | 'decide';
 
-type SectionId = (typeof SECTIONS)[number]['id'];
+const STEPS: { key: StepKey; num: number; label: string }[] = [
+  { key: 'complaint', num: 1, label: 'Complaint' },
+  { key: 'website', num: 2, label: 'Website proof' },
+  { key: 'who', num: 3, label: 'Who runs it' },
+  { key: 'money', num: 4, label: 'Money' },
+  { key: 'risk', num: 5, label: 'Risk' },
+  { key: 'decide', num: 6, label: 'Decide' },
+];
+
+const PAYMENT_MODE_PILLS = [
+  'UPI',
+  'QR code',
+  'Bank transfer',
+  'IMPS',
+  'NEFT',
+  'RTGS',
+  'Debit/credit card',
+  'Net banking',
+  'Payment gateway',
+  'Digital wallet',
+  'Payment link',
+  'Cryptocurrency',
+  'Gift card',
+  'International payment',
+];
+
+const UNAVAILABLE_REASONS = [
+  { code: 'website_unavailable', label: 'Page unavailable' },
+  { code: 'login_required', label: 'Login required' },
+  { code: 'private_profile', label: 'Private profile' },
+  { code: 'suspended_website', label: 'Account suspended' },
+  { code: 'access_denied', label: 'Access denied' },
+  { code: 'captcha_blocked', label: 'CAPTCHA/bot check' },
+  { code: 'geo_blocked', label: 'Blocked in this region' },
+  { code: 'timeout', label: 'Timed out' },
+  { code: 'expired_domain', label: 'Domain expired' },
+  { code: 'dns_failure', label: 'DNS failure' },
+];
+
+function scoreRingColor(score?: number | null): string {
+  if (score == null) return '#64748b';
+  if (score >= 85) return '#dc2626';
+  if (score >= 60) return '#ea580c';
+  if (score >= 30) return '#d97706';
+  return '#059669';
+}
 
 export const ComplaintInvestigationPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
-  const { currentUser, getComplaintDetail, submitVerification, saveLocalIntelligence } = useAppState();
+  const navigate = useNavigate();
+  const { currentUser, submitVerification, saveLocalIntelligence } = useAppState();
 
-  const [complaint, setComplaint] = useState<BackendComplaintDetail | null>(null);
+  const [detail, setDetail] = useState<BackendComplaintDetail | null>(null);
+  const [riskConfig, setRiskConfig] = useState<BackendRiskRuleConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activeSection, setActiveSection] = useState<SectionId>('overview');
+  const [banner, setBanner] = useState<string | null>(null);
+  const [activeStep, setActiveStep] = useState<StepKey>('complaint');
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  const [decision, setDecision] = useState<
-    'confirmed_fraud' | 'suspicious_monitor' | 'false_positive' | 'needs_more_info'
-  >('confirmed_fraud');
-  const [selectedCategory, setSelectedCategory] = useState<FraudCategoryCode>(
-    'suspicious_undetermined'
-  );
-  const [remarks, setRemarks] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [savedBanner, setSavedBanner] = useState<string | null>(null);
+  // Step 1: Indicator add/edit
+  const [showRawJson, setShowRawJson] = useState(false);
+  const [showAddInd, setShowAddInd] = useState(false);
+  const [newIndType, setNewIndType] = useState('domain');
+  const [newIndVal, setNewIndVal] = useState('');
+  const [editingLinkId, setEditingLinkId] = useState<string | null>(null);
+  const [editingVal, setEditingVal] = useState('');
 
-  // Local Intelligence Record manager state
-  const [intelType, setIntelType] = useState('domain');
-  const [intelValue, setIntelValue] = useState('');
-  const [intelStatus, setIntelStatus] = useState('under_monitoring');
-  const [intelSource, setIntelSource] = useState('TN Cyber Crime Local Watchlist');
-  const [intelRef, setIntelRef] = useState('');
-  const [intelReason, setIntelReason] = useState('');
-  const [intelSaving, setIntelSaving] = useState(false);
-  const [intelSavedMsg, setIntelSavedMsg] = useState<string | null>(null);
-
-  // Phase 3 inspection & enrichment state
+  // Step 2: Website proof
   const [inspectUrl, setInspectUrl] = useState('');
-  const [inspecting, setInspecting] = useState(false);
-  const [inspectError, setInspectError] = useState<string | null>(null);
-  const [enrichingDomain, setEnrichingDomain] = useState<string | null>(null);
-  const [enrichError, setEnrichError] = useState<string | null>(null);
-  const [screenshotUrls, setScreenshotUrls] = useState<Record<string, string>>({});
-  const [orchestrating, setOrchestrating] = useState(false);
-  const [orchestrateError, setOrchestrateError] = useState<string | null>(null);
+  const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
 
-  // Phase 5 Verification, Notices & Monitoring state
-  const [actionType, setActionType] = useState('accept_ai');
-  const [decisionReason, setDecisionReason] = useState('');
-  const [recommendedAction, setRecommendedAction] = useState('');
-  const [confirmedFlags, setConfirmedFlags] = useState<string[]>([]);
-  const [rejectedFlags, setRejectedFlags] = useState<string[]>([]);
-  const [recipientType, setRecipientType] = useState('domain_registrar');
-  const [recipientName, setRecipientName] = useState('');
-  const [complianceDeadline, setComplianceDeadline] = useState('');
-  const [editedNoticeText, setEditedNoticeText] = useState('');
-  const [noticeBusy, setNoticeBusy] = useState(false);
-  const [noticeError, setNoticeError] = useState<string | null>(null);
-  const [monFreq, setMonFreq] = useState(24);
-  const [monBusy, setMonBusy] = useState(false);
-  const [txMethod, setTxMethod] = useState('upi');
+  // Step 3: Domain + Local Intel
+  const [domainInput, setDomainInput] = useState('');
+  const [intelVal, setIntelVal] = useState('');
+  const [intelType, setIntelType] = useState('domain');
+  const [intelStatus, setIntelStatus] = useState('previously_reported');
+  const [intelSource, setIntelSource] = useState('TN Cyber Crime Local Intel');
+  const [intelReason, setIntelReason] = useState('');
+
+  // Step 4: Manual transaction
+  const [showAddTx, setShowAddTx] = useState(false);
+  const [txMethod, setTxMethod] = useState('UPI');
   const [txGateway, setTxGateway] = useState('');
-  const [txIdVal, setTxIdVal] = useState('');
+  const [txIdentifier, setTxIdentifier] = useState('');
+  const [txAmount, setTxAmount] = useState('');
   const [txRef, setTxRef] = useState('');
   const [txAnon, setTxAnon] = useState(false);
-  const [txSusp, setTxSusp] = useState(false);
-  const [txSaving, setTxSaving] = useState(false);
+  const [txSuspicious, setTxSuspicious] = useState(false);
 
-  const loadDetail = async () => {
+  // Step 5: Risk flag agree checkboxes
+  const [flagDecisions, setFlagDecisions] = useState<Record<string, boolean>>({});
+
+  // Step 6: Decide + Notice + Watch
+  const [actionType, setActionType] = useState('accept_ai');
+  const [decision, setDecision] = useState('confirmed_fraud');
+  const [finalCategory, setFinalCategory] = useState('suspicious_undetermined');
+  const [decisionReason] = useState('');
+  const [recommendedAction, setRecommendedAction] = useState('');
+  const [remarks, setRemarks] = useState('');
+  const [noticeRecipientType, setNoticeRecipientType] = useState('domain_registrar');
+  const [noticeRecipientName, setNoticeRecipientName] = useState('');
+  const [noticeDeadline, setNoticeDeadline] = useState('48 hours');
+  const [noticeCustomText, setNoticeCustomText] = useState('');
+
+  const loadDetail = useCallback(async () => {
     if (!id) return;
     setLoading(true);
     setError(null);
     try {
-      const data = await getComplaintDetail(id);
-      setComplaint(data);
-      if (data.latest_verification) {
-        setDecision(data.latest_verification.decision);
-        setSelectedCategory(data.latest_verification.final_category as FraudCategoryCode);
-        setRemarks(data.latest_verification.remarks);
+      const [d, cfg] = await Promise.all([
+        apiClient.getComplaintDetail(id),
+        apiClient.getRiskConfig().catch(() => null),
+      ]);
+      setDetail(d);
+      if (cfg) setRiskConfig(cfg);
+
+      const firstUrl = d.indicators.find((i) => i.indicator_type === 'url')?.raw_value || '';
+      const firstDom = d.indicators.find((i) => i.indicator_type === 'domain')?.normalized_value || '';
+      setInspectUrl((prev) => prev || firstUrl || (firstDom ? `https://${firstDom}` : ''));
+      setDomainInput((prev) => prev || firstDom);
+      setIntelVal((prev) => prev || firstDom);
+
+      if (d.latest_risk_assessment) {
+        setFinalCategory(d.latest_risk_assessment.fraud_type || 'suspicious_undetermined');
+        setFlagDecisions(d.latest_risk_assessment.officer_flag_decisions || {});
+      }
+      if (d.latest_verification) {
+        setDecision(d.latest_verification.decision);
+        setFinalCategory(d.latest_verification.final_category);
+        setRemarks(d.latest_verification.remarks);
+        setRecommendedAction(d.latest_verification.recommended_action || '');
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load complaint.');
+      setError(err instanceof Error ? err.message : 'Failed to load case.');
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    if (!id) return;
-    let active = true;
-    getComplaintDetail(id)
-      .then((data) => {
-        if (!active) return;
-        setComplaint(data);
-        setError(null);
-        if (data.latest_verification) {
-          setDecision(data.latest_verification.decision);
-          setSelectedCategory(
-            data.latest_verification.final_category as FraudCategoryCode
-          );
-          setRemarks(data.latest_verification.remarks);
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(
-          err instanceof Error ? err.message : 'Failed to load complaint.'
-        );
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  if (loading) {
+  useEffect(() => {
+    const t = setTimeout(() => {
+      void loadDetail();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [loadDetail]);
+
+  useEffect(() => {
+    const latestInsp = detail?.website_inspections?.[0];
+    if (!latestInsp?.screenshot_evidence_id) {
+      return;
+    }
+    let revoked = false;
+    let objUrl: string | null = null;
+    apiClient
+      .fetchEvidenceBlobUrl(latestInsp.screenshot_evidence_id)
+      .then((u) => {
+        if (revoked) {
+          URL.revokeObjectURL(u);
+        } else {
+          objUrl = u;
+          setScreenshotUrl(u);
+        }
+      })
+      .catch(() => setScreenshotUrl(null));
+    return () => {
+      revoked = true;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [detail?.website_inspections]);
+
+  if (loading && !detail) {
     return (
-      <div className="rounded-lg border border-zinc-200 bg-white p-8 text-center text-sm text-zinc-500">
-        Loading complaint investigation record...
-      </div>
+      <div className="p-8 text-sm text-[#5c6370]">Loading case investigation...</div>
     );
   }
 
-  if (error || !complaint) {
+  if (error || !detail) {
     return (
-      <div className="rounded-lg border border-zinc-200 bg-white p-8 text-center">
-        <h1 className="text-lg font-semibold text-zinc-900">
-          Complaint Not Found
-        </h1>
-        <p className="mt-1 text-sm text-zinc-500">
-          {error || 'The requested NCRP complaint record could not be located.'}
-        </p>
-        <Link
-          to="/review"
-          className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-4 py-2 text-xs font-medium text-white"
+      <div className="p-8 max-w-2xl mx-auto">
+        <div className="bg-red-50 border border-red-200 rounded p-4 text-sm text-red-800">
+          {error || 'Case not found.'}
+        </div>
+        <button
+          type="button"
+          onClick={() => navigate('/')}
+          className="mt-4 text-xs font-medium text-[#111827] hover:underline"
         >
-          <ArrowLeft className="h-3.5 w-3.5" /> Back to Review Findings
-        </Link>
+          ← Back to My work
+        </button>
       </div>
     );
   }
 
-  const handleSaveVerification = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    setSavedBanner(null);
+  const latestInsp = detail.website_inspections[0] || null;
+  const latestDom = detail.domain_intel[0] || null;
+  const latestPay = detail.latest_payment_assessment;
+  const latestRisk = detail.latest_risk_assessment;
+  const latestNotice = detail.notices[0] || null;
+  const hasMonitoring = detail.monitoring_records.some((m) => m.is_active);
+  const riskScore = latestRisk?.overall_score ?? null;
+
+  const runAction = async (key: string, fn: () => Promise<void>, successMsg?: string) => {
+    setBusyAction(key);
+    setError(null);
+    setBanner(null);
     try {
-      await submitVerification(complaint.id, {
-        officer_name: currentUser?.full_name || 'Insp. R. Karthikeyan',
-        action_type: actionType,
-        decision,
-        final_category: selectedCategory,
-        decision_reason: decisionReason.trim() || undefined,
-        recommended_action: recommendedAction.trim() || undefined,
-        confirmed_red_flags: confirmedFlags,
-        rejected_red_flags: rejectedFlags,
-        remarks: remarks.trim() || 'Reviewed extracted indicators and leads.',
-      });
+      await fn();
       await loadDetail();
-      setSavedBanner('Officer verification decision saved to audit history.');
+      if (successMsg) setBanner(successMsg);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed.');
     } finally {
-      setSubmitting(false);
+      setBusyAction(null);
     }
   };
 
+  // Workflow stage tracker for Step 6
+  const wfStage = (() => {
+    if (hasMonitoring) return 5;
+    if (latestNotice?.status === 'officer_approved') return 4;
+    if (detail.admin_review_status === 'approved' || detail.admin_review_status === 'sent_back') return 3;
+    if (detail.admin_review_status === 'waiting_for_admin') return 2;
+    return 1;
+  })();
+
+  const backTarget = currentUser?.role === 'admin' ? '/admin/approvals' : '/';
+  const backLabel = currentUser?.role === 'admin' ? 'Approvals' : 'My work';
+
   return (
-    <div className="space-y-6">
-      {/* Top Case Header */}
-      <div className="rounded-lg border border-zinc-200 bg-white p-5">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <Link
-              to="/review"
-              className="inline-flex items-center gap-1 text-xs font-medium text-zinc-500 hover:text-zinc-900"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" /> Back to Review Findings
-            </Link>
-            <div className="mt-2 flex flex-wrap items-center gap-3">
-              <h1 className="font-mono text-xl font-semibold text-zinc-900">
-                {complaint.ncrp_ack_no}
-              </h1>
-              <InvestigationStatusBadge
-                status={(complaint.processing_status as InvestigationStatus) || 'ready_for_review'}
-              />
-              {complaint.latest_verification && (
-                <ProvenanceBadge kind="officer_verified" />
-              )}
-            </div>
-            <div className="mt-1.5 text-xs text-zinc-500">
-              {complaint.state_district || 'District N/A'} • Incident Date:{' '}
-              {complaint.complaint_date || 'N/A'} • Reported Loss:{' '}
-              <span className="font-mono font-semibold text-zinc-800">
-                {complaint.amount_lost_inr !== null
-                  ? `₹${complaint.amount_lost_inr.toLocaleString('en-IN')}`
-                  : 'N/A'}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={orchestrating || currentUser?.role === 'viewer'}
-              onClick={async () => {
-                setOrchestrating(true);
-                setOrchestrateError(null);
-                try {
-                  await apiClient.orchestrateInvestigation(complaint.id);
-                  await loadDetail();
-                } catch (err) {
-                  setOrchestrateError(err instanceof Error ? err.message : 'Orchestration failed.');
-                } finally {
-                  setOrchestrating(false);
-                }
-              }}
-              className="rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:bg-zinc-100"
-            >
-              {orchestrating ? 'Running Assessment...' : 'Run / Refresh Assessment'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveSection('verification')}
-              className="rounded-md bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800"
-            >
-              Verify &amp; Classify Case
-            </button>
-          </div>
-        </div>
-        {orchestrateError && (
-          <div className="mt-3 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-            {orchestrateError}
-          </div>
-        )}
-
-        {/* 8-Section Navigation Bar */}
-        <div className="mt-5 flex gap-1.5 overflow-x-auto border-t border-zinc-100 pt-4">
-          {SECTIONS.map((sec) => {
-            const active = activeSection === sec.id;
-            return (
+    <div className="min-h-screen bg-[#f5efe6] pb-12">
+      {/* Dark Navy Case Header */}
+      <div className="bg-[#0d1424] text-white border-b border-slate-800">
+        <div className="max-w-7xl mx-auto px-6 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div className="flex items-center gap-4">
               <button
-                key={sec.id}
                 type="button"
-                onClick={() => setActiveSection(sec.id)}
-                className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                  active
-                    ? 'bg-zinc-900 text-white'
-                    : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200'
-                }`}
+                onClick={() => navigate(backTarget)}
+                className="inline-flex items-center gap-1.5 text-xs text-slate-300 hover:text-white"
               >
-                {sec.num}. {sec.label}
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>{backLabel}</span>
               </button>
-            );
-          })}
+              <button
+                type="button"
+                onClick={() => navigate(`/complaints/${detail.id}/record`)}
+                className="inline-flex items-center gap-1.5 text-xs text-slate-300 hover:text-white border border-slate-700 px-2.5 py-1 rounded"
+              >
+                <FileText className="w-3.5 h-3.5 text-[#ea580c]" />
+                <span>Full case record</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={busyAction === 'orchestrate'}
+              onClick={() =>
+                runAction(
+                  'orchestrate',
+                  async () => {
+                    await apiClient.orchestrateInvestigation(detail.id);
+                  },
+                  'Investigation analysis updated.'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#ea580c] hover:bg-orange-600 text-white rounded transition-colors disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>
+                {busyAction === 'orchestrate' ? 'Running analysis...' : 'Run investigation analysis'}
+              </span>
+            </button>
+          </div>
+
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div>
+              <div className="text-xl font-semibold font-mono text-white">
+                {detail.primary_indicator || detail.ncrp_ack_no}
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
+                <span>
+                  Complaint ID: <strong className="text-white font-mono">{detail.ncrp_ack_no}</strong>
+                </span>
+                <span>
+                  Money lost:{' '}
+                  <strong className="text-white">
+                    {detail.amount_lost_inr != null
+                      ? `₹${detail.amount_lost_inr.toLocaleString('en-IN')}`
+                      : '—'}
+                  </strong>
+                </span>
+                <span>
+                  Website type:{' '}
+                  <strong className="text-white">
+                    {latestRisk?.fraud_type || detail.reported_category || 'Pending'}
+                  </strong>
+                </span>
+                <span>
+                  Domain age:{' '}
+                  <strong className="text-white">
+                    {latestDom?.domain_age_days != null ? `${latestDom.domain_age_days} days` : 'Unknown'}
+                  </strong>
+                </span>
+                <span>
+                  Payment risk:{' '}
+                  <strong className="text-white">
+                    {latestPay?.payment_risk_score != null
+                      ? `${Math.round(latestPay.payment_risk_score)}/100 (${latestPay.risk_level})`
+                      : latestPay?.risk_level || 'Not checked'}
+                  </strong>
+                </span>
+              </div>
+            </div>
+
+            {/* Circular Risk Score Ring */}
+            <div className="flex items-center gap-3 bg-[#162036] border border-slate-700/80 rounded-md px-4 py-2.5 self-start lg:self-auto">
+              <div
+                className="w-12 h-12 rounded-full flex items-center justify-center border-4 font-semibold text-sm"
+                style={{ borderColor: scoreRingColor(riskScore) }}
+              >
+                {riskScore != null ? Math.round(riskScore) : '—'}
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-400 uppercase tracking-wider">Overall risk</div>
+                <div className="text-sm font-semibold text-white">
+                  {latestRisk?.risk_level || 'Not scored'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 6-Step Navigation Bar */}
+          <div className="mt-5 flex flex-wrap gap-1.5 border-t border-slate-800 pt-3">
+            {STEPS.map((s) => {
+              const active = activeStep === s.key;
+              return (
+                <button
+                  key={s.key}
+                  type="button"
+                  onClick={() => setActiveStep(s.key)}
+                  className={`px-3.5 py-1.5 rounded text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-[#ea580c] text-white'
+                      : 'bg-[#162036] text-slate-300 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {s.num}. {s.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
-      {/* Section 1: Overview & Narrative */}
-      {activeSection === 'overview' && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-          <div className="space-y-4 rounded-lg border border-zinc-200 bg-white p-6 lg:col-span-2">
-            <h2 className="text-sm font-semibold text-zinc-900">
-              1. Original Complaint Information &amp; Intake Details
-            </h2>
-            <div>
-              <div className="text-xs font-medium text-zinc-500">
-                Complaint Narrative
-              </div>
-              <p className="mt-1 rounded-md border border-zinc-200 bg-zinc-50 p-4 text-sm leading-relaxed text-zinc-800">
-                {complaint.narrative_text}
-              </p>
-            </div>
-            {complaint.crime_additional_info && (
-              <div>
-                <div className="text-xs font-medium text-zinc-500">
-                  Crime Additional Information
-                </div>
-                <p className="mt-1 rounded-md border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-800">
-                  {complaint.crime_additional_info}
-                </p>
-              </div>
-            )}
-            {complaint.suspect_details && (
-              <div>
-                <div className="text-xs font-medium text-zinc-500">
-                  Suspect Details
-                </div>
-                <p className="mt-1 rounded-md border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-800">
-                  {complaint.suspect_details}
-                </p>
-              </div>
-            )}
-            {complaint.evidence_references && (
-              <div>
-                <div className="text-xs font-medium text-zinc-500">
-                  Evidence References
-                </div>
-                <p className="mt-1 rounded-md border border-zinc-200 bg-zinc-50 p-3 font-mono text-xs text-zinc-800">
-                  {complaint.evidence_references}
-                </p>
-              </div>
-            )}
-          </div>
-
-          <div className="space-y-4 rounded-lg border border-zinc-200 bg-white p-6">
-            <h3 className="text-sm font-semibold text-zinc-900">
-              Preserved Raw Fields &amp; Metadata
-            </h3>
-            <div className="space-y-2 text-xs">
-              <div>
-                <span className="text-zinc-500">Reported Category: </span>
-                <span className="font-medium text-zinc-900">
-                  {complaint.reported_category || 'N/A'}
-                </span>
-              </div>
-              <div>
-                <span className="text-zinc-500">Jurisdiction: </span>
-                <span className="font-medium text-zinc-900">
-                  {complaint.jurisdiction_details || 'N/A'}
-                </span>
-              </div>
-              <div>
-                <span className="text-zinc-500">Extracted Indicators: </span>
-                <span className="font-mono font-semibold text-zinc-900">
-                  {complaint.indicators.length}
-                </span>
-              </div>
-              <div>
-                <span className="text-zinc-500">Shared-Indicator Leads: </span>
-                <span className="font-mono font-semibold text-zinc-900">
-                  {complaint.correlations.length}
-                </span>
-              </div>
-            </div>
-            <div className="border-t border-zinc-100 pt-3">
-              <div className="text-xs font-medium text-zinc-500">
-                Original Row Columns (Preserved)
-              </div>
-              <pre className="mt-1.5 max-h-48 overflow-auto rounded border border-zinc-200 bg-zinc-50 p-2 font-mono text-[11px] text-zinc-700">
-                {JSON.stringify(complaint.raw_row_json, null, 2)}
-              </pre>
+      {/* Main Step Content */}
+      <div className="max-w-7xl mx-auto px-6 pt-6 space-y-5">
+        {detail.admin_review_status === 'sent_back' && (
+          <div className="bg-red-50 border border-red-200 rounded-md p-4 flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+            <div className="text-xs text-red-900">
+              <div className="font-semibold">Sent back by Admin ({detail.admin_reviewed_by || 'Admin'})</div>
+              <p className="mt-0.5">{detail.admin_comment}</p>
             </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Section 2: Extracted Indicators */}
-      {activeSection === 'indicators' && (
-        <div className="rounded-lg border border-zinc-200 bg-white">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-5 py-4">
-            <h2 className="text-sm font-semibold text-zinc-900">
-              2. Layered Extracted Indicators ({complaint.indicators.length})
-            </h2>
-            <span className="rounded border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 font-mono text-[11px] text-zinc-600">
-              Local AI Layer: {complaint.ai_extraction_status}
-            </span>
+        {error && (
+          <div className="bg-red-50 border border-red-200 rounded px-4 py-2.5 text-xs text-red-800">
+            {error}
           </div>
-          {complaint.indicators.length === 0 ? (
-            <div className="p-6 text-sm text-zinc-500">
-              No digital indicators were extracted from this complaint.
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-zinc-200 bg-zinc-50 uppercase text-zinc-500">
-                  <tr>
-                    <th className="px-5 py-3 font-medium">Type &amp; Method</th>
-                    <th className="px-5 py-3 font-medium">Original Value</th>
-                    <th className="px-5 py-3 font-medium">Normalized</th>
-                    <th className="px-5 py-3 font-medium">Source Field &amp; Excerpt</th>
-                    <th className="px-5 py-3 font-medium">Local Intel Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-100">
-                  {complaint.indicators.map((ind) => (
-                    <tr key={ind.id}>
-                      <td className="px-5 py-3">
-                        <div className="font-medium text-zinc-900">{ind.sub_type}</div>
-                        <div className="font-mono text-[11px] text-zinc-500">
-                          {ind.extraction_method} • {ind.validation_status} ({Math.round(ind.confidence * 100)}%)
-                        </div>
-                      </td>
-                      <td className="px-5 py-3 font-mono text-zinc-800">
-                        {ind.raw_value}
-                      </td>
-                      <td className="px-5 py-3 font-mono text-zinc-600">
-                        {ind.normalized_value}
-                      </td>
-                      <td className="px-5 py-3 text-zinc-600">
-                        <div className="font-mono text-[11px] text-zinc-500">
-                          [{ind.source_field}]
-                        </div>
-                        <div className="max-w-xs truncate">{ind.source_text_excerpt}</div>
-                      </td>
-                      <td className="px-5 py-3">
-                        <span className="rounded border border-zinc-200 bg-zinc-50 px-2 py-0.5 font-mono text-[11px] font-medium text-zinc-800">
-                          {ind.local_intel_status}
-                        </span>
-                        {ind.local_intel_source && (
-                          <div className="mt-1 text-[11px] text-zinc-500">
-                            {ind.local_intel_source}
-                            {ind.local_intel_reference ? ` (${ind.local_intel_reference})` : ''}
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Section 3: Website Inspection & Evidence */}
-      {activeSection === 'website' && (
-        <div className="space-y-4">
-          <div className="rounded-lg border border-zinc-200 bg-white p-5">
-            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-              <div>
-                <h2 className="text-sm font-semibold text-zinc-900">
-                  3. Isolated Website Inspection &amp; Evidence
-                </h2>
-                <p className="text-xs text-zinc-500">
-                  Executes only inside an isolated Playwright container with egress proxy enforcement.
-                </p>
-              </div>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const target =
-                    inspectUrl.trim() ||
-                    complaint.indicators.find((i) => i.indicator_type === 'url' || i.indicator_type === 'payment_link')?.normalized_value ||
-                    '';
-                  if (!target) return;
-                  setInspecting(true);
-                  setInspectError(null);
-                  try {
-                    await apiClient.inspectWebsite(complaint.id, target);
-                    await loadDetail();
-                  } catch (err) {
-                    setInspectError(err instanceof Error ? err.message : 'Inspection failed.');
-                  } finally {
-                    setInspecting(false);
-                  }
-                }}
-                className="flex flex-wrap items-center gap-2"
-              >
-                <input
-                  type="text"
-                  value={inspectUrl}
-                  onChange={(e) => setInspectUrl(e.target.value)}
-                  placeholder={
-                    complaint.indicators.find((i) => i.indicator_type === 'url' || i.indicator_type === 'payment_link')?.normalized_value ||
-                    'https://example-url...'
-                  }
-                  className="w-64 rounded border border-zinc-300 px-2.5 py-1.5 font-mono text-xs text-zinc-900"
-                />
-                <button
-                  type="submit"
-                  disabled={inspecting || currentUser?.role === 'viewer'}
-                  className="rounded-md bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:bg-zinc-300"
-                >
-                  {inspecting ? 'Inspecting...' : 'Inspect Website'}
-                </button>
-              </form>
-            </div>
-            {inspectError && (
-              <div className="mt-3 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-                {inspectError}
-              </div>
-            )}
+        )}
+        {banner && (
+          <div className="bg-emerald-50 border border-emerald-200 rounded px-4 py-2.5 text-xs text-emerald-900">
+            {banner}
           </div>
+        )}
 
-          {complaint.website_inspections.length === 0 ? (
-            <div className="rounded-lg border border-zinc-200 bg-white p-6 text-sm text-zinc-500">
-              No website inspections recorded yet for this complaint.
-            </div>
-          ) : (
-            complaint.website_inspections.map((site) => (
-              <div
-                key={site.id}
-                className="space-y-4 rounded-lg border border-zinc-200 bg-white p-6"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 pb-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Globe className="h-4 w-4 text-zinc-500" />
-                      <span className="font-mono text-sm font-semibold text-zinc-900">
-                        {site.original_url}
-                      </span>
-                    </div>
-                    <div className="mt-1 text-xs text-zinc-500">
-                      Final URL: <span className="font-mono">{site.final_url || 'N/A'}</span> • HTTP:{' '}
-                      <span className="font-mono">{site.http_status ?? 'N/A'}</span> •{' '}
-                      {new Date(site.inspected_at).toLocaleString()}
-                    </div>
-                  </div>
-                  <span className="rounded border border-zinc-300 bg-zinc-50 px-2.5 py-0.5 font-mono text-xs font-medium text-zinc-800">
-                    {site.inspection_status}
-                  </span>
-                </div>
+        {/* STEP 1 — COMPLAINT */}
+        {activeStep === 'complaint' && (
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              {/* Complaint Card */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5">
+                <h2 className="text-sm font-semibold text-[#111827] mb-3">Complaint</h2>
+                <dl className="grid grid-cols-2 gap-y-2.5 gap-x-4 text-xs">
+                  <dt className="text-[#5c6370]">Complaint ID</dt>
+                  <dd className="font-mono font-medium text-[#111827]">{detail.ncrp_ack_no}</dd>
+                  <dt className="text-[#5c6370]">Date</dt>
+                  <dd className="text-[#111827]">{detail.complaint_date || '—'}</dd>
+                  <dt className="text-[#5c6370]">District</dt>
+                  <dd className="text-[#111827]">{detail.state_district || '—'}</dd>
+                  <dt className="text-[#5c6370]">Reported category</dt>
+                  <dd className="text-[#111827]">{detail.reported_category || '—'}</dd>
+                  <dt className="text-[#5c6370]">Amount lost</dt>
+                  <dd className="font-semibold text-[#111827]">
+                    {detail.amount_lost_inr != null
+                      ? `₹${detail.amount_lost_inr.toLocaleString('en-IN')}`
+                      : '—'}
+                  </dd>
+                </dl>
+              </div>
 
-                {site.failure_reason && (
-                  <div className="rounded border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950">
-                    <strong>Status Note:</strong> {site.failure_reason}
-                  </div>
-                )}
-
-                {site.page_title && (
-                  <div className="text-xs text-zinc-700">
-                    <strong>Website Title:</strong> {site.page_title}
-                  </div>
-                )}
-
-                {site.visible_text && (
-                  <div>
-                    <div className="text-xs font-semibold text-zinc-700">Visible Page Text</div>
-                    <p className="mt-1 rounded border border-zinc-200 bg-zinc-50 p-3 font-mono text-[11px] text-zinc-700">
-                      {site.visible_text}
-                    </p>
-                  </div>
-                )}
-
-                {site.suspicious_claims.length > 0 && (
-                  <div className="rounded border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-                    <strong>Suspicious Claims Observed:</strong>
-                    <ul className="mt-1 list-disc pl-4">
-                      {site.suspicious_claims.map((c) => (
-                        <li key={c}>{c}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {site.screenshot_evidence_id && (
-                  <div className="space-y-2 rounded border border-zinc-200 bg-zinc-50 p-3 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono text-[11px] text-zinc-600">
-                        Screenshot SHA-256: {site.screenshot_sha256}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const url = await apiClient.fetchEvidenceBlobUrl(site.screenshot_evidence_id!);
-                          setScreenshotUrls((prev) => ({ ...prev, [site.id]: url }));
-                        }}
-                        className="rounded border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 hover:bg-zinc-100"
-                      >
-                        Load Screenshot Preview
-                      </button>
-                    </div>
-                    {screenshotUrls[site.id] && (
-                      <img
-                        src={screenshotUrls[site.id]}
-                        alt={`Screenshot of ${site.original_url}`}
-                        className="max-h-72 rounded border border-zinc-300"
-                      />
-                    )}
-                  </div>
-                )}
-              </div>
-            ))
-          )}
-        </div>
-      )}
-
-      {/* Section 4: Local Intelligence Manager + Domain Intel Pending Phase 3 */}
-      {activeSection === 'domain' && (
-        <div className="space-y-6">
-          <div className="rounded-lg border border-zinc-200 bg-white p-6">
-            <div className="flex items-center justify-between border-b border-zinc-100 pb-3">
-              <div>
-                <h2 className="text-sm font-semibold text-zinc-900">
-                  4. Local Intelligence Records
-                </h2>
-                <p className="text-xs text-zinc-500">
-                  Record verified local intelligence statuses backed by an explicit source and reference.
-                </p>
-              </div>
-              <span className="rounded border border-zinc-200 bg-zinc-50 px-2.5 py-0.5 text-xs font-medium text-zinc-700">
-                Officer / Admin Only
-              </span>
-            </div>
-
-            {intelSavedMsg && (
-              <div className="mt-3 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                {intelSavedMsg}
-              </div>
-            )}
-
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!intelValue.trim()) return;
-                setIntelSaving(true);
-                setIntelSavedMsg(null);
-                try {
-                  await saveLocalIntelligence({
-                    indicator_type: intelType,
-                    normalized_value: intelValue.trim(),
-                    status: intelStatus,
-                    source: intelSource.trim() || 'Local Watchlist',
-                    reference: intelRef.trim() || undefined,
-                    reason: intelReason.trim() || undefined,
-                  });
-                  await loadDetail();
-                  setIntelSavedMsg(`Saved intelligence record for "${intelValue.trim()}" (${intelStatus}).`);
-                  setIntelValue('');
-                  setIntelRef('');
-                  setIntelReason('');
-                } finally {
-                  setIntelSaving(false);
-                }
-              }}
-              className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
-            >
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">Indicator Type</label>
-                <select
-                  value={intelType}
-                  onChange={(e) => setIntelType(e.target.value)}
-                  className="mt-1 w-full rounded border border-zinc-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900"
-                >
-                  <option value="domain">domain</option>
-                  <option value="url">url</option>
-                  <option value="upi_id">upi_id</option>
-                  <option value="phone">phone</option>
-                  <option value="email">email</option>
-                  <option value="telegram">telegram</option>
-                  <option value="whatsapp">whatsapp</option>
-                  <option value="social_media">social_media</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">Normalized Indicator Value</label>
-                <input
-                  type="text"
-                  required
-                  value={intelValue}
-                  onChange={(e) => setIntelValue(e.target.value)}
-                  placeholder="e.g. parivahan-echallan-verify.in"
-                  className="mt-1 w-full rounded border border-zinc-300 px-2.5 py-1.5 font-mono text-xs text-zinc-900"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">Intelligence Status</label>
-                <select
-                  value={intelStatus}
-                  onChange={(e) => setIntelStatus(e.target.value)}
-                  className="mt-1 w-full rounded border border-zinc-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900"
-                >
-                  <option value="new">New</option>
-                  <option value="previously_reported">Previously Reported</option>
-                  <option value="blacklisted">Blacklisted</option>
-                  <option value="under_monitoring">Under Monitoring</option>
-                  <option value="previously_actioned">Previously Actioned</option>
-                  <option value="whitelisted_benign">Whitelisted / Benign</option>
-                  <option value="unknown">Unknown</option>
-                  <option value="not_checked">Not Checked</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">Source</label>
-                <input
-                  type="text"
-                  required
-                  value={intelSource}
-                  onChange={(e) => setIntelSource(e.target.value)}
-                  className="mt-1 w-full rounded border border-zinc-300 px-2.5 py-1.5 text-xs text-zinc-900"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">Reference ID</label>
-                <input
-                  type="text"
-                  value={intelRef}
-                  onChange={(e) => setIntelRef(e.target.value)}
-                  placeholder="e.g. WL-2026-10"
-                  className="mt-1 w-full rounded border border-zinc-300 px-2.5 py-1.5 font-mono text-xs text-zinc-900"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">Reason</label>
-                <input
-                  type="text"
-                  value={intelReason}
-                  onChange={(e) => setIntelReason(e.target.value)}
-                  placeholder="Reason / basis for status"
-                  className="mt-1 w-full rounded border border-zinc-300 px-2.5 py-1.5 text-xs text-zinc-900"
-                />
-              </div>
-              <div className="sm:col-span-2 lg:col-span-3">
-                <button
-                  type="submit"
-                  disabled={intelSaving || currentUser?.role === 'viewer'}
-                  className="rounded-md bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:bg-zinc-300"
-                >
-                  {intelSaving ? 'Saving...' : 'Save Local Intelligence Record'}
-                </button>
-              </div>
-            </form>
-          </div>
-
-          <div className="rounded-lg border border-zinc-200 bg-white p-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 pb-3">
-              <div>
-                <h3 className="text-sm font-semibold text-zinc-900">
-                  Domain, DNS, Hosting, SSL &amp; Blacklist Intelligence
-                </h3>
-                <p className="text-xs text-zinc-500">
-                  Enrich extracted domains using public DNS/RDAP/TLS and authorised blacklist feeds.
-                </p>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {Array.from(
-                  new Set(
-                    complaint.indicators
-                      .filter((i) => i.indicator_type === 'domain')
-                      .map((i) => i.normalized_value)
-                  )
-                ).map((domName) => (
+              {/* Crime Additional Information Card */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold text-[#111827]">Crime Additional Information</h2>
                   <button
-                    key={domName}
                     type="button"
-                    disabled={enrichingDomain === domName || currentUser?.role === 'viewer'}
-                    onClick={async () => {
-                      setEnrichingDomain(domName);
-                      setEnrichError(null);
-                      try {
-                        await apiClient.enrichDomain(complaint.id, domName);
-                        await loadDetail();
-                      } catch (err) {
-                        setEnrichError(err instanceof Error ? err.message : 'Domain enrichment failed.');
-                      } finally {
-                        setEnrichingDomain(null);
-                      }
-                    }}
-                    className="rounded border border-zinc-300 bg-white px-3 py-1.5 font-mono text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:bg-zinc-100"
+                    onClick={() => setShowRawJson(!showRawJson)}
+                    className="text-[11px] text-[#ea580c] hover:underline"
                   >
-                    {enrichingDomain === domName ? `Enriching ${domName}...` : `Enrich ${domName}`}
+                    {showRawJson ? 'Hide original row' : 'View Original Complaint Data'}
                   </button>
-                ))}
+                </div>
+                <div className="text-xs text-[#111827] bg-white border border-[#e5dec9] rounded p-3 leading-relaxed">
+                  {detail.narrative_text}
+                </div>
+                {detail.crime_additional_info && (
+                  <div className="text-xs text-[#5c6370]">
+                    <span className="font-medium text-[#111827]">Additional info: </span>
+                    {detail.crime_additional_info}
+                  </div>
+                )}
+                {detail.suspect_details && (
+                  <div className="text-xs text-[#5c6370]">
+                    <span className="font-medium text-[#111827]">Suspect details: </span>
+                    {detail.suspect_details}
+                  </div>
+                )}
+                {showRawJson && (
+                  <pre className="text-[11px] font-mono bg-white border border-[#e5dec9] rounded p-2.5 overflow-x-auto max-h-40">
+                    {JSON.stringify(detail.raw_row_json, null, 2)}
+                  </pre>
+                )}
               </div>
             </div>
 
-            {enrichError && (
-              <div className="mt-3 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-                {enrichError}
+            {/* Items found in this complaint */}
+            <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-[#111827]">
+                  Items found in this complaint ({detail.indicators.length})
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowAddInd(!showAddInd)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#111827] text-white rounded"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add missing item</span>
+                </button>
               </div>
-            )}
 
-            {complaint.domain_intel.length === 0 ? (
-              <p className="mt-3 text-xs text-zinc-500">
-                No domain intelligence retrieved yet. Click an Enrich button above to query DNS, RDAP, SSL, and blacklist feeds.
-              </p>
-            ) : (
-              <div className="mt-4 space-y-4">
-                {complaint.domain_intel.map((di) => (
-                  <div key={di.id} className="rounded border border-zinc-200 bg-zinc-50 p-4 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 pb-2">
-                      <span className="font-mono text-sm font-semibold text-zinc-900">{di.domain_name}</span>
-                      <span className="rounded border border-zinc-300 bg-white px-2 py-0.5 font-mono text-[11px]">
-                        Status: {di.retrieval_status || 'unknown'}
-                      </span>
-                    </div>
-                    <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                      <div>
-                        <div className="text-zinc-500">Registrar &amp; Age</div>
-                        <div className="font-medium text-zinc-900">{di.registrar || 'Unknown'}</div>
-                        <div className="text-zinc-600">
-                          Age: {di.domain_age_days !== null ? `${di.domain_age_days} days` : 'Unknown'}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-zinc-500">Hosting &amp; ASN</div>
-                        <div className="font-mono text-zinc-900">IP: {di.hosting_ip || 'Unavailable'}</div>
-                        <div className="text-zinc-600">{di.hosting_provider || di.asn || 'ASN Unknown'}</div>
-                      </div>
-                      <div>
-                        <div className="text-zinc-500">SSL / TLS</div>
-                        <div className="text-zinc-900">
-                          HTTPS: {di.https_available ? 'Available' : 'Unavailable'} ({di.ssl_issuer || 'Unknown'})
-                        </div>
-                        {di.ssl_error && <div className="text-rose-700">{di.ssl_error}</div>}
-                      </div>
-                    </div>
+              {showAddInd && (
+                <div className="bg-white border border-[#e5dec9] rounded p-3 flex flex-wrap items-end gap-2">
+                  <div>
+                    <label className="block text-[11px] text-[#5c6370] mb-1">Type</label>
+                    <select
+                      value={newIndType}
+                      onChange={(e) => setNewIndType(e.target.value)}
+                      className="px-2.5 py-1.5 text-xs border border-[#e5dec9] rounded bg-white"
+                    >
+                      <option value="domain">Domain</option>
+                      <option value="url">URL</option>
+                      <option value="upi">UPI ID</option>
+                      <option value="phone">Phone</option>
+                      <option value="email">Email</option>
+                      <option value="telegram">Telegram</option>
+                      <option value="whatsapp">WhatsApp</option>
+                      <option value="social_media">Social media</option>
+                      <option value="payment_link">Payment link</option>
+                    </select>
                   </div>
-                ))}
-              </div>
-            )}
+                  <div className="flex-1 min-w-[200px]">
+                    <label className="block text-[11px] text-[#5c6370] mb-1">Value</label>
+                    <input
+                      type="text"
+                      value={newIndVal}
+                      onChange={(e) => setNewIndVal(e.target.value)}
+                      placeholder="e.g. fraud-site.in or scam@ybl"
+                      className="w-full px-2.5 py-1.5 text-xs border border-[#e5dec9] rounded"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!newIndVal.trim() || busyAction === 'add-ind'}
+                    onClick={() =>
+                      runAction('add-ind', async () => {
+                        await apiClient.addComplaintIndicator(detail.id, {
+                          indicator_type: newIndType,
+                          value: newIndVal.trim(),
+                        });
+                        setNewIndVal('');
+                        setShowAddInd(false);
+                      })
+                    }
+                    className="px-3 py-1.5 text-xs font-medium bg-[#111827] text-white rounded disabled:opacity-50"
+                  >
+                    Save item
+                  </button>
+                </div>
+              )}
 
-            {complaint.blacklist_lookups.length > 0 && (
-              <div className="mt-4">
-                <h4 className="text-xs font-semibold uppercase tracking-wider text-zinc-600">
-                  Blacklist &amp; Threat Intelligence Lookups
-                </h4>
-                <div className="mt-2 overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="border-b border-zinc-200 bg-zinc-50 text-zinc-500">
+              <div className="overflow-x-auto border border-[#e5dec9] rounded bg-white">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#e5dec9] bg-[#f5efe6]/60 text-[#5c6370]">
+                      <th className="py-2 px-3 font-medium">Type</th>
+                      <th className="py-2 px-3 font-medium">Extracted value</th>
+                      <th className="py-2 px-3 font-medium">Found by</th>
+                      <th className="py-2 px-3 font-medium">Seen before?</th>
+                      <th className="py-2 px-3 font-medium text-right">Correct?</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#e5dec9]">
+                    {detail.indicators.length === 0 ? (
                       <tr>
-                        <th className="px-3 py-2 font-medium">Indicator</th>
-                        <th className="px-3 py-2 font-medium">Scope &amp; Source</th>
-                        <th className="px-3 py-2 font-medium">Outcome</th>
-                        <th className="px-3 py-2 font-medium">Notes / Status</th>
+                        <td colSpan={5} className="py-6 text-center text-[#5c6370]">
+                          No digital indicators extracted from this complaint.
+                        </td>
+                      </tr>
+                    ) : (
+                      detail.indicators.map((ind) => (
+                        <tr key={ind.link_id || `${ind.id}-${ind.source_field}`}>
+                          <td className="py-2 px-3 capitalize text-[#5c6370]">{ind.sub_type}</td>
+                          <td className="py-2 px-3 font-mono text-[#111827]">
+                            {editingLinkId === ind.link_id ? (
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={editingVal}
+                                  onChange={(e) => setEditingVal(e.target.value)}
+                                  className="px-2 py-1 text-xs border border-[#e5dec9] rounded"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    runAction('edit-ind', async () => {
+                                      if (ind.link_id) {
+                                        await apiClient.updateComplaintIndicator(detail.id, ind.link_id, {
+                                          corrected_value: editingVal,
+                                        });
+                                      }
+                                      setEditingLinkId(null);
+                                    })
+                                  }
+                                  className="px-2 py-1 text-[11px] bg-[#111827] text-white rounded"
+                                >
+                                  Save
+                                </button>
+                              </div>
+                            ) : (
+                              ind.normalized_value
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-[#5c6370]">{ind.source_field}</td>
+                          <td className="py-2 px-3">
+                            <span className="px-2 py-0.5 rounded bg-[#f5efe6] border border-[#e5dec9] text-[11px]">
+                              {ind.local_intel_status.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            {ind.link_id && (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  title="Confirm"
+                                  onClick={() =>
+                                    runAction(`ind-${ind.link_id}`, async () => {
+                                      await apiClient.updateComplaintIndicator(detail.id, ind.link_id!, {
+                                        officer_status: 'confirmed',
+                                      });
+                                    })
+                                  }
+                                  className={`p-1 rounded border ${
+                                    ind.officer_status === 'confirmed'
+                                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                      : 'border-[#e5dec9] text-[#5c6370] hover:text-emerald-700'
+                                  }`}
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Mark incorrect"
+                                  onClick={() =>
+                                    runAction(`ind-${ind.link_id}`, async () => {
+                                      await apiClient.updateComplaintIndicator(detail.id, ind.link_id!, {
+                                        officer_status: 'incorrect',
+                                      });
+                                    })
+                                  }
+                                  className={`p-1 rounded border ${
+                                    ind.officer_status === 'incorrect'
+                                      ? 'bg-red-50 border-red-300 text-red-800'
+                                      : 'border-[#e5dec9] text-[#5c6370] hover:text-red-700'
+                                  }`}
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Edit value"
+                                  onClick={() => {
+                                    setEditingLinkId(ind.link_id || null);
+                                    setEditingVal(ind.normalized_value);
+                                  }}
+                                  className="p-1 rounded border border-[#e5dec9] text-[#5c6370] hover:text-[#111827]"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Compared with our database */}
+            <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+              <h2 className="text-sm font-semibold text-[#111827]">
+                Compared with our database ({detail.correlations.length})
+              </h2>
+              {detail.correlations.length === 0 ? (
+                <p className="text-xs text-[#5c6370]">
+                  No matching records found in previous complaints or local intelligence.
+                </p>
+              ) : (
+                <div className="overflow-x-auto border border-[#e5dec9] rounded bg-white">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="border-b border-[#e5dec9] bg-[#f5efe6]/60 text-[#5c6370]">
+                        <th className="py-2 px-3 font-medium">Match type</th>
+                        <th className="py-2 px-3 font-medium">Extracted item</th>
+                        <th className="py-2 px-3 font-medium">Matched record</th>
+                        <th className="py-2 px-3 font-medium">Explanation</th>
+                        <th className="py-2 px-3 font-medium text-right">Case report</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-zinc-100">
-                      {complaint.blacklist_lookups.map((bl) => (
-                        <tr key={bl.id}>
-                          <td className="px-3 py-2 font-mono text-zinc-900">{bl.indicator_value}</td>
-                          <td className="px-3 py-2 text-zinc-700">
-                            {bl.source_name} ({bl.source_scope})
+                    <tbody className="divide-y divide-[#e5dec9]">
+                      {detail.correlations.map((c, idx) => (
+                        <tr key={idx}>
+                          <td className="py-2 px-3">
+                            <span
+                              className={`text-[11px] font-medium px-2 py-0.5 rounded border ${
+                                c.match_quality === 'exact'
+                                  ? 'bg-red-50 text-red-800 border-red-200'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                              }`}
+                            >
+                              {c.match_label}
+                            </span>
                           </td>
-                          <td className="px-3 py-2 font-mono font-semibold text-zinc-800">{bl.outcome}</td>
-                          <td className="px-3 py-2 text-zinc-500">{bl.raw_status || '—'}</td>
+                          <td className="py-2 px-3 font-mono text-[#111827]">{c.source_indicator}</td>
+                          <td className="py-2 px-3">
+                            <div className="font-mono text-[#111827]">{c.target_ack_no}</div>
+                            {c.target_district && (
+                              <div className="text-[11px] text-[#5c6370]">{c.target_district}</div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-[#5c6370]">{c.match_reason}</td>
+                          <td className="py-2 px-3 text-right">
+                            {c.target_complaint_id ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  apiClient.openLinkedCaseReportPdf(c.target_complaint_id!, {
+                                    indicator: c.shared_indicator,
+                                    matchType: c.match_label,
+                                    evidenceNote: c.match_reason,
+                                  })
+                                }
+                                className="text-xs font-medium text-[#ea580c] hover:underline"
+                              >
+                                Open PDF
+                              </button>
+                            ) : (
+                              <span className="text-[#5c6370]">Intel record</span>
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              </div>
-            )}
-          </div>
-
-          {/* Periodic Monitoring Controls (Phase 5) */}
-          <div className="rounded-lg border border-zinc-200 bg-white p-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 pb-3">
-              <div>
-                <h3 className="text-sm font-semibold text-zinc-900">
-                  Periodic Domain &amp; Website Monitoring
-                </h3>
-                <p className="text-xs text-zinc-500">
-                  Detect DNS, IP, SSL, blacklist, or website changes on a configured schedule.
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <select
-                  value={monFreq}
-                  onChange={(e) => setMonFreq(Number(e.target.value))}
-                  className="rounded border border-zinc-300 bg-white px-2 py-1 text-xs text-zinc-800"
-                >
-                  <option value={6}>Every 6 hours</option>
-                  <option value={12}>Every 12 hours</option>
-                  <option value={24}>Every 24 hours</option>
-                  <option value={72}>Every 72 hours</option>
-                </select>
-                <button
-                  type="button"
-                  disabled={monBusy || currentUser?.role === 'viewer'}
-                  onClick={async () => {
-                    const dom = complaint.indicators.find((i) => i.indicator_type === 'domain')?.normalized_value;
-                    const url = complaint.indicators.find((i) => i.indicator_type === 'url' || i.indicator_type === 'payment_link')?.normalized_value;
-                    setMonBusy(true);
-                    try {
-                      await apiClient.createMonitoring({
-                        complaint_id: complaint.id,
-                        domain_name: dom,
-                        target_url: url,
-                        frequency_hours: monFreq,
-                      });
-                      await loadDetail();
-                    } finally {
-                      setMonBusy(false);
-                    }
-                  }}
-                  className="rounded-md bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:bg-zinc-300"
-                >
-                  {monBusy ? 'Enabling...' : 'Enable Monitoring'}
-                </button>
-              </div>
+              )}
             </div>
-
-            {complaint.monitoring_records.length === 0 ? (
-              <p className="mt-3 text-xs text-zinc-500">
-                Monitoring is not enabled for this complaint yet.
-              </p>
-            ) : (
-              <div className="mt-3 space-y-2">
-                {complaint.monitoring_records.map((mr) => (
-                  <div key={mr.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-200 bg-zinc-50 p-3 text-xs">
-                    <div>
-                      <div className="font-mono font-medium text-zinc-900">
-                        {mr.domain_name || mr.target_url || 'Target'} • Every {mr.frequency_hours}h
-                      </div>
-                      <div className="text-zinc-500">
-                        Status: {mr.is_active ? 'Active' : 'Paused'} • Last Checked:{' '}
-                        {mr.last_checked_at ? new Date(mr.last_checked_at).toLocaleString() : 'Never'}
-                      </div>
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        disabled={currentUser?.role === 'viewer'}
-                        onClick={async () => {
-                          await apiClient.runMonitoringCheck(mr.id);
-                          await loadDetail();
-                        }}
-                        className="rounded border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 hover:bg-zinc-100"
-                      >
-                        Run Check Now
-                      </button>
-                      <button
-                        type="button"
-                        disabled={currentUser?.role === 'viewer'}
-                        onClick={async () => {
-                          await apiClient.updateMonitoring(mr.id, { is_active: !mr.is_active });
-                          await loadDetail();
-                        }}
-                        className="rounded border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 hover:bg-zinc-100"
-                      >
-                        {mr.is_active ? 'Disable' : 'Enable'}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Section 5: Payment Intelligence */}
-      {activeSection === 'payment' && (
-        <div className="space-y-4">
-          {/* Manual Verified Transaction Entry */}
-          <div className="rounded-lg border border-zinc-200 bg-white p-5">
-            <h3 className="text-sm font-semibold text-zinc-900">
-              Record Verified Transaction Details
-            </h3>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setTxSaving(true);
-                try {
-                  await apiClient.addTransaction(complaint.id, {
-                    payment_method: txMethod,
-                    payment_gateway: txGateway.trim() || undefined,
-                    identifier_value: txIdVal.trim() || undefined,
-                    transaction_ref: txRef.trim() || undefined,
-                    is_anonymous_transfer: txAnon,
-                    is_suspicious_payment: txSusp,
-                  });
-                  setTxGateway('');
-                  setTxIdVal('');
-                  setTxRef('');
-                  await loadDetail();
-                } finally {
-                  setTxSaving(false);
-                }
-              }}
-              className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4"
-            >
-              <select
-                value={txMethod}
-                onChange={(e) => setTxMethod(e.target.value)}
-                className="rounded border border-zinc-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900"
-              >
-                <option value="upi">UPI</option>
-                <option value="imps_neft_rtgs">IMPS / NEFT / RTGS</option>
-                <option value="bank_transfer">Bank Transfer</option>
-                <option value="payment_gateway">Payment Gateway</option>
-                <option value="cryptocurrency">Cryptocurrency</option>
-                <option value="gift_card">Gift Card</option>
-                <option value="qr_code">QR Code</option>
-              </select>
-              <input
-                type="text"
-                value={txGateway}
-                onChange={(e) => setTxGateway(e.target.value)}
-                placeholder="Payment Gateway / Bank"
-                className="rounded border border-zinc-300 px-2.5 py-1.5 text-xs text-zinc-900"
-              />
-              <input
-                type="text"
-                value={txIdVal}
-                onChange={(e) => setTxIdVal(e.target.value)}
-                placeholder="UPI / Account / Wallet ID"
-                className="rounded border border-zinc-300 px-2.5 py-1.5 font-mono text-xs text-zinc-900"
-              />
-              <input
-                type="text"
-                value={txRef}
-                onChange={(e) => setTxRef(e.target.value)}
-                placeholder="UTR / Tx Reference"
-                className="rounded border border-zinc-300 px-2.5 py-1.5 font-mono text-xs text-zinc-900"
-              />
-              <label className="flex items-center gap-1.5 text-xs text-zinc-700">
-                <input type="checkbox" checked={txAnon} onChange={(e) => setTxAnon(e.target.checked)} />
-                Anonymous Transfer
-              </label>
-              <label className="flex items-center gap-1.5 text-xs text-zinc-700">
-                <input type="checkbox" checked={txSusp} onChange={(e) => setTxSusp(e.target.checked)} />
-                Suspicious Payment
-              </label>
-              <div className="sm:col-span-2">
-                <button
-                  type="submit"
-                  disabled={txSaving || currentUser?.role === 'viewer'}
-                  className="rounded-md bg-zinc-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:bg-zinc-300"
-                >
-                  {txSaving ? 'Saving...' : 'Save Transaction Record'}
-                </button>
-              </div>
-            </form>
-          </div>
-
-          {!complaint.latest_payment_assessment ? (
-            <div className="rounded-lg border border-zinc-200 bg-white p-6">
-              <h2 className="text-sm font-semibold text-zinc-900">5. Payment Intelligence</h2>
-              <p className="mt-2 text-xs text-zinc-600">
-                No payment assessment has been run yet. Click <strong>Run / Refresh Assessment</strong> above to analyse payment modes, identifiers, and red flags.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-5 rounded-lg border border-zinc-200 bg-white p-6">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 pb-4">
+        {/* STEP 2 — WEBSITE PROOF */}
+        {activeStep === 'website' && (
+          <div className="space-y-5">
+            <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-semibold text-zinc-900">
-                    5. Payment Intelligence &amp; Red-Flag Assessment
+                  <h2 className="text-sm font-semibold text-[#111827]">
+                    Isolated website inspection (Docker / Playwright)
                   </h2>
-                  <p className="text-xs text-zinc-500">
-                    {complaint.latest_payment_assessment.data_availability_note}
+                  <p className="text-xs text-[#5c6370]">
+                    Suspicious URLs are only inspected inside an isolated container with egress validation, never on your browser.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="rounded border border-zinc-300 bg-zinc-50 px-2.5 py-1 font-mono text-xs font-semibold text-zinc-900">
-                    {complaint.latest_payment_assessment.payment_risk_score !== null
-                      ? `Payment Risk: ${complaint.latest_payment_assessment.payment_risk_score}/100`
-                      : 'Insufficient Data'}
-                  </span>
-                  <span className="rounded border border-zinc-200 bg-zinc-100 px-2 py-1 text-xs font-medium uppercase text-zinc-800">
-                    {complaint.latest_payment_assessment.risk_level}
-                  </span>
+                  <input
+                    type="text"
+                    value={inspectUrl}
+                    onChange={(e) => setInspectUrl(e.target.value)}
+                    placeholder="https://suspicious-site.example"
+                    className="px-3 py-1.5 text-xs bg-white border border-[#e5dec9] rounded w-64 font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={!inspectUrl.trim() || busyAction === 'inspect'}
+                    onClick={() =>
+                      runAction(
+                        'inspect',
+                        async () => {
+                          await apiClient.inspectWebsite(detail.id, inspectUrl.trim());
+                        },
+                        'Website inspection recorded.'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#111827] text-white rounded disabled:opacity-50"
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>{busyAction === 'inspect' ? 'Inspecting...' : 'Capture again'}</span>
+                  </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2">
-                <div className="rounded border border-zinc-200 p-3">
-                  <div className="font-semibold text-zinc-800">Detected Payment Modes</div>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {complaint.latest_payment_assessment.detected_modes.length === 0 ? (
-                      <span className="text-zinc-500">None detected</span>
+              {latestInsp ? (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                  {/* Screenshot */}
+                  <div className="bg-white border border-[#e5dec9] rounded p-3 flex flex-col justify-between">
+                    {screenshotUrl ? (
+                      <img
+                        src={screenshotUrl}
+                        alt="Captured website screenshot"
+                        className="w-full rounded border border-[#e5dec9] object-contain max-h-80"
+                      />
                     ) : (
-                      complaint.latest_payment_assessment.detected_modes.map((m) => (
-                        <span key={m} className="rounded bg-zinc-100 px-2 py-0.5 font-mono text-zinc-800">
-                          {m}
-                        </span>
-                      ))
+                      <div className="h-56 flex flex-col items-center justify-center text-xs text-[#5c6370] bg-[#f5efe6]/50 rounded">
+                        <Globe className="w-6 h-6 mb-2 text-[#5c6370]" />
+                        <span>No screenshot captured ({latestInsp.inspection_status.replace(/_/g, ' ')})</span>
+                        {latestInsp.failure_reason && (
+                          <span className="mt-1 px-4 text-center text-[11px] text-amber-800">
+                            {latestInsp.failure_reason}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {latestInsp.screenshot_evidence_id && (
+                      <div className="mt-3 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const url = await apiClient.fetchEvidenceBlobUrl(
+                              latestInsp.screenshot_evidence_id!
+                            );
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `proof_${detail.ncrp_ack_no}.png`;
+                            a.click();
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#e5dec9] rounded hover:bg-[#f5efe6]"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download proof</span>
+                        </button>
+                      </div>
                     )}
                   </div>
-                </div>
-                <div className="rounded border border-zinc-200 p-3">
-                  <div className="font-semibold text-zinc-800">
-                    Extracted Payment Identifiers ({complaint.latest_payment_assessment.extracted_identifiers.length})
-                  </div>
-                  <ul className="mt-1.5 space-y-1 font-mono text-[11px] text-zinc-700">
-                    {complaint.latest_payment_assessment.extracted_identifiers.map((idItem) => (
-                      <li key={idItem.normalized_value}>
-                        [{idItem.sub_type}] {idItem.normalized_value}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
 
-              {complaint.latest_payment_assessment.red_flags.length > 0 && (
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-600">
-                    Payment Red Flags
+                  {/* Proof Details */}
+                  <div className="bg-white border border-[#e5dec9] rounded p-4">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[#5c6370] mb-3">
+                      Proof details
+                    </h3>
+                    <dl className="grid grid-cols-3 gap-y-2 text-xs">
+                      <dt className="text-[#5c6370]">Status</dt>
+                      <dd className="col-span-2 font-medium text-[#111827]">
+                        {latestInsp.inspection_status.replace(/_/g, ' ')}
+                      </dd>
+                      <dt className="text-[#5c6370]">Original URL</dt>
+                      <dd className="col-span-2 font-mono break-all">{latestInsp.original_url}</dd>
+                      <dt className="text-[#5c6370]">Final URL</dt>
+                      <dd className="col-span-2 font-mono break-all">{latestInsp.final_url || '—'}</dd>
+                      <dt className="text-[#5c6370]">HTTP status</dt>
+                      <dd className="col-span-2">{latestInsp.http_status ?? '—'}</dd>
+                      <dt className="text-[#5c6370]">Page title</dt>
+                      <dd className="col-span-2">{latestInsp.page_title || '—'}</dd>
+                      <dt className="text-[#5c6370]">Captured at</dt>
+                      <dd className="col-span-2">
+                        {new Date(latestInsp.inspected_at).toLocaleString()}
+                      </dd>
+                      <dt className="text-[#5c6370]">Screenshot SHA-256</dt>
+                      <dd className="col-span-2 font-mono text-[11px] break-all">
+                        {latestInsp.screenshot_sha256 || '—'}
+                      </dd>
+                    </dl>
                   </div>
-                  {complaint.latest_payment_assessment.red_flags.map((rf) => (
-                    <div key={rf.rule_code} className="rounded border border-amber-200 bg-amber-50/70 p-3 text-xs">
-                      <div className="flex items-center justify-between font-semibold text-amber-950">
-                        <span>{rf.title}</span>
-                        <span className="font-mono">+{rf.weight} pts ({rf.rule_code})</span>
-                      </div>
-                      <p className="mt-1 text-amber-900">{rf.explanation}</p>
-                      <div className="mt-1 font-mono text-[11px] text-zinc-600">
-                        Evidence: {rf.supporting_evidence.join('; ')}
-                      </div>
-                    </div>
-                  ))}
                 </div>
+              ) : (
+                <p className="text-xs text-[#5c6370]">
+                  No website inspection has been run yet for this case.
+                </p>
               )}
-            </div>
-          )}
-        </div>
-      )}
 
-      {/* Section 6: Complaint Correlation (Phase 2 Live) */}
-      {activeSection === 'correlation' && (
-        <div className="rounded-lg border border-zinc-200 bg-white">
-          <div className="border-b border-zinc-200 px-5 py-4">
-            <h2 className="text-sm font-semibold text-zinc-900">
-              6. Shared-Indicator Complaint Correlations ({complaint.correlations.length})
-            </h2>
-            <p className="mt-0.5 text-xs text-zinc-500">
-              Shared indicators are investigative leads only — not proof of a common offender.
-            </p>
-          </div>
-          {complaint.correlations.length === 0 ? (
-            <div className="p-6 text-sm text-zinc-500">
-              No shared indicators found with other uploaded complaints yet.
-            </div>
-          ) : (
-            <div className="divide-y divide-zinc-100">
-              {complaint.correlations.map((cor, idx) => (
-                <div
-                  key={`${cor.link_kind}-${cor.target_complaint_id ?? cor.target_ack_no}-${idx}`}
-                  className="flex flex-col justify-between gap-3 px-5 py-4 sm:flex-row sm:items-center"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Link2 className="h-4 w-4 text-zinc-500" />
-                      <span className="font-mono text-xs font-semibold text-zinc-900">
-                        {cor.target_ack_no}
-                      </span>
-                      <span className="rounded border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[11px] font-medium text-zinc-700">
-                        {cor.link_kind === 'intelligence_record'
-                          ? `Intel Lead (${cor.intel_status ?? 'recorded'})`
-                          : 'Linked Complaint'}
-                      </span>
+              {/* Unavailable Reasons Checklist */}
+              <div>
+                <div className="text-[11px] font-medium text-[#5c6370] mb-2">
+                  Possible unavailable inspection statuses
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {UNAVAILABLE_REASONS.map((r) => {
+                    const matched = latestInsp?.inspection_status === r.code;
+                    return (
                       <span
-                        className={`rounded border px-2 py-0.5 text-[11px] font-semibold uppercase ${
-                          cor.match_quality === 'exact'
-                            ? 'border-rose-200 bg-rose-50 text-rose-800'
-                            : 'border-amber-200 bg-amber-50 text-amber-800'
+                        key={r.code}
+                        className={`text-[11px] px-2.5 py-1 rounded border ${
+                          matched
+                            ? 'bg-amber-100 border-amber-300 text-amber-900 font-medium'
+                            : 'bg-white border-[#e5dec9] text-[#5c6370]'
                         }`}
                       >
-                        {cor.match_quality} ({cor.match_reason})
+                        {r.label}
                       </span>
-                      {cor.target_district && (
-                        <span className="text-xs text-zinc-500">
-                          {cor.target_district}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1 text-xs text-zinc-700">
-                      <strong>{cor.indicator_type}:</strong>{' '}
-                      <span className="font-mono">{cor.shared_indicator}</span>{' '}
-                      <span className="text-zinc-500">
-                        (Source: {cor.source_field} ↔ {cor.target_field})
-                      </span>
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-zinc-500">
-                      {cor.lead_note}
-                    </div>
-                  </div>
-                  {cor.link_kind === 'complaint' && cor.target_complaint_id ? (
-                    <Link
-                      to={`/complaints/${cor.target_complaint_id}`}
-                      className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50"
-                    >
-                      Open Linked Case <ExternalLink className="h-3 w-3" />
-                    </Link>
-                  ) : (
-                    <span className="shrink-0 rounded border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-medium text-zinc-600">
-                      Intelligence Record Lead
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Section 7: Explainable Risk & Red Flags */}
-      {activeSection === 'risk' && (
-        <div className="space-y-4">
-          {!complaint.latest_risk_assessment ? (
-            <div className="rounded-lg border border-zinc-200 bg-white p-6">
-              <h2 className="text-sm font-semibold text-zinc-900">
-                7. Explainable Preliminary Risk Assessment
-              </h2>
-              <p className="mt-2 text-xs text-zinc-600">
-                Click <strong>Run / Refresh Assessment</strong> above to generate a preliminary explainable risk assessment and fraud category suggestion.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-5 rounded-lg border border-zinc-200 bg-white p-6">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 pb-4">
-                <div>
-                  <h2 className="text-sm font-semibold text-zinc-900">
-                    7. Explainable Preliminary Risk &amp; Fraud Category Assessment
-                  </h2>
-                  <p className="text-xs text-zinc-500">
-                    Preliminary only — human verification is mandatory. Config: {complaint.latest_risk_assessment.config_version} •{' '}
-                    History runs: {complaint.risk_assessment_history.length}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="rounded border border-zinc-300 bg-zinc-50 px-2.5 py-1 font-mono text-xs font-semibold text-zinc-900">
-                    {complaint.latest_risk_assessment.overall_score !== null
-                      ? `Overall Score: ${complaint.latest_risk_assessment.overall_score}/100`
-                      : 'Insufficient Data'}
-                  </span>
-                  <span className="rounded border border-zinc-200 bg-zinc-100 px-2 py-1 text-xs font-medium uppercase text-zinc-800">
-                    {complaint.latest_risk_assessment.risk_level}
-                  </span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 text-xs lg:grid-cols-2">
-                <div className="rounded border border-amber-200 bg-amber-50/40 p-4">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-zinc-900">Preliminary Fraud Category Suggestion</span>
-                    <ProvenanceBadge kind="ai_advisory" />
-                  </div>
-                  <div className="mt-1.5 font-mono text-sm font-semibold text-zinc-900">
-                    {complaint.latest_risk_assessment.fraud_type}
-                  </div>
-                  <p className="mt-1 text-zinc-700">
-                    {complaint.latest_risk_assessment.classification_explanation}
-                  </p>
-                  {complaint.latest_risk_assessment.alternative_categories &&
-                    complaint.latest_risk_assessment.alternative_categories.length > 0 && (
-                      <div className="mt-1.5 text-[11px] text-zinc-600">
-                        Alternatives: {complaint.latest_risk_assessment.alternative_categories.join(', ')}
-                      </div>
-                    )}
-                </div>
-
-                <div className="rounded border border-zinc-200 bg-zinc-50 p-4">
-                  <div className="font-semibold text-zinc-900">
-                    AI Analysis &amp; Confidence Transparency
-                  </div>
-                  <p className="mt-1 text-zinc-700">{complaint.latest_risk_assessment.llm_summary}</p>
-                  <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] text-zinc-600">
-                    <div>Rule Certainty: <strong>{complaint.latest_risk_assessment.rule_certainty}</strong></div>
-                    <div>Evidence Completeness: <strong>{Math.round((complaint.latest_risk_assessment.evidence_completeness ?? 0) * 100)}%</strong></div>
-                    <div>External Intel: <strong>{complaint.latest_risk_assessment.external_source_confidence}</strong></div>
-                    <div>LLM Status: <strong>{complaint.latest_risk_assessment.llm_available ? 'Available' : 'Unavailable'}</strong></div>
-                  </div>
-                </div>
-              </div>
-
-              {complaint.latest_risk_assessment.factor_contributions && (
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-600">
-                    Individual Factor Contributions
-                  </div>
-                  {complaint.latest_risk_assessment.factor_contributions.map((fc) => (
-                    <div key={fc.factor} className="rounded border border-zinc-200 bg-zinc-50 p-3 text-xs">
-                      <div className="flex justify-between font-semibold text-zinc-900">
-                        <span>{fc.factor}</span>
-                        <span className="font-mono">+{fc.points} / {fc.weight} pts</span>
-                      </div>
-                      <div className="mt-0.5 text-zinc-600">{fc.rationale}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {complaint.latest_risk_assessment.missing_information &&
-                complaint.latest_risk_assessment.missing_information.length > 0 && (
-                  <div className="rounded border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700">
-                    <div className="font-semibold text-zinc-900">Missing Information &amp; Limitations</div>
-                    <ul className="mt-1 list-disc pl-4">
-                      {complaint.latest_risk_assessment.missing_information.map((m) => (
-                        <li key={m}>{m}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Section 8: Officer Verification & Section 79(3)(b) Notice */}
-      {activeSection === 'verification' && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          <form
-            onSubmit={handleSaveVerification}
-            className="space-y-4 rounded-lg border border-zinc-200 bg-white p-6"
-          >
-            <div className="flex items-center justify-between border-b border-zinc-100 pb-3">
-              <h2 className="text-sm font-semibold text-zinc-900">
-                8. Mandatory Officer Verification
-              </h2>
-              {complaint.latest_verification && (
-                <ProvenanceBadge kind="officer_verified" />
-              )}
-            </div>
-
-            {savedBanner && (
-              <div className="flex items-center gap-2 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <CheckCircle2 className="h-4 w-4 text-emerald-700" />
-                <span>{savedBanner}</span>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">
-                  Review Action
-                </label>
-                <select
-                  value={actionType}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setActionType(v);
-                    if (v === 'further_examination') setDecision('needs_more_info');
-                    else if (v === 'benign_false_positive') {
-                      setDecision('false_positive');
-                      setSelectedCategory('benign');
-                    } else if (v === 'accept_ai' && complaint.latest_risk_assessment?.fraud_type) {
-                      setDecision('confirmed_fraud');
-                      setSelectedCategory(complaint.latest_risk_assessment.fraud_type as FraudCategoryCode);
-                    }
-                  }}
-                  className="mt-1 w-full rounded-md border border-zinc-300 bg-white px-2.5 py-2 text-xs text-zinc-900"
-                >
-                  <option value="accept_ai">Accept Suggested Classification</option>
-                  <option value="modify_classification">Modify Classification</option>
-                  <option value="reject_classification">Reject Classification</option>
-                  <option value="further_examination">Mark for Further Examination</option>
-                  <option value="benign_false_positive">Mark Benign / False Positive</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">
-                  Verification Decision
-                </label>
-                <select
-                  value={decision}
-                  onChange={(e) =>
-                    setDecision(
-                      e.target.value as
-                        | 'confirmed_fraud'
-                        | 'suspicious_monitor'
-                        | 'false_positive'
-                        | 'needs_more_info'
-                    )
-                  }
-                  className="mt-1 w-full rounded-md border border-zinc-300 bg-white px-2.5 py-2 text-xs text-zinc-900"
-                >
-                  <option value="confirmed_fraud">Confirmed Fraud</option>
-                  <option value="suspicious_monitor">Suspicious — Monitor</option>
-                  <option value="needs_more_info">Further Examination</option>
-                  <option value="false_positive">Benign / False Positive</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-zinc-700">
-                Final Fraud Classification Category
-              </label>
-              <select
-                value={selectedCategory}
-                onChange={(e) =>
-                  setSelectedCategory(e.target.value as FraudCategoryCode)
-                }
-                className="mt-1 w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900"
-              >
-                {FRAUD_CATEGORIES.map((cat) => (
-                  <option key={cat.code} value={cat.code}>
-                    {cat.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Individual Red Flag Confirmation/Rejection */}
-            {complaint.latest_payment_assessment &&
-              complaint.latest_payment_assessment.red_flags.length > 0 && (
-                <div className="space-y-1.5 rounded border border-zinc-200 bg-zinc-50 p-3 text-xs">
-                  <div className="font-semibold text-zinc-800">Confirm / Reject Individual Red Flags</div>
-                  {complaint.latest_payment_assessment.red_flags.map((rf) => {
-                    const isConf = confirmedFlags.includes(rf.rule_code);
-                    const isRej = rejectedFlags.includes(rf.rule_code);
-                    return (
-                      <div key={rf.rule_code} className="flex items-center justify-between gap-2 py-1">
-                        <span className="text-zinc-700">{rf.title}</span>
-                        <div className="flex gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setConfirmedFlags((p) => Array.from(new Set([...p, rf.rule_code])));
-                              setRejectedFlags((p) => p.filter((x) => x !== rf.rule_code));
-                            }}
-                            className={`rounded border px-2 py-0.5 text-[11px] ${
-                              isConf ? 'border-emerald-600 bg-emerald-600 text-white' : 'border-zinc-300 bg-white text-zinc-700'
-                            }`}
-                          >
-                            Confirm
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRejectedFlags((p) => Array.from(new Set([...p, rf.rule_code])));
-                              setConfirmedFlags((p) => p.filter((x) => x !== rf.rule_code));
-                            }}
-                            className={`rounded border px-2 py-0.5 text-[11px] ${
-                              isRej ? 'border-rose-600 bg-rose-600 text-white' : 'border-zinc-300 bg-white text-zinc-700'
-                            }`}
-                          >
-                            Reject
-                          </button>
-                        </div>
-                      </div>
                     );
                   })}
                 </div>
-              )}
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">
-                  Reason for Accept / Modify / Reject
-                </label>
-                <input
-                  type="text"
-                  value={decisionReason}
-                  onChange={(e) => setDecisionReason(e.target.value)}
-                  placeholder="Basis for officer decision..."
-                  className="mt-1 w-full rounded-md border border-zinc-300 px-3 py-1.5 text-xs text-zinc-900"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-700">
-                  Recommended Next Action
-                </label>
-                <input
-                  type="text"
-                  value={recommendedAction}
-                  onChange={(e) => setRecommendedAction(e.target.value)}
-                  placeholder="e.g. Draft Sec 79(3)(b) / Monitor"
-                  className="mt-1 w-full rounded-md border border-zinc-300 px-3 py-1.5 text-xs text-zinc-900"
-                />
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-zinc-700">
-                Reviewer Remarks
-              </label>
-              <textarea
-                rows={3}
-                value={remarks}
-                onChange={(e) => setRemarks(e.target.value)}
-                placeholder="Enter verification rationale, evidence observations, or follow-up instructions..."
-                className="mt-1 w-full rounded-md border border-zinc-300 p-3 text-sm text-zinc-900"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={submitting || currentUser?.role === 'viewer'}
-              className="w-full rounded-md bg-zinc-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-zinc-800 disabled:bg-zinc-400"
-            >
-              {submitting ? 'Saving...' : 'Record Officer Verification Decision'}
-            </button>
-
-            {complaint.verifications.length > 0 && (
-              <div className="border-t border-zinc-100 pt-3 text-xs">
-                <div className="font-semibold text-zinc-700">
-                  Verification Decision History ({complaint.verifications.length})
-                </div>
-                <ul className="mt-1.5 space-y-1 text-zinc-600">
-                  {complaint.verifications.map((v) => (
-                    <li key={v.id}>
-                      {new Date(v.decided_at).toLocaleString()} — <strong>{v.decision}</strong> ({v.final_category}) by {v.officer_name}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </form>
-
-          {/* Section 79(3)(b) Draft Notice Builder */}
-          <div className="space-y-4 rounded-lg border border-zinc-200 bg-white p-6">
-            <div className="flex items-center justify-between border-b border-zinc-100 pb-3">
-              <h2 className="text-sm font-semibold text-zinc-900">
-                Section 79(3)(b) Draft Notice
-              </h2>
-              <span className="text-[11px] text-zinc-500">
-                Requires officer verification • Never auto-issued
-              </span>
-            </div>
-
-            {noticeError && (
-              <div className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-                {noticeError}
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <select
-                value={recipientType}
-                onChange={(e) => setRecipientType(e.target.value)}
-                className="rounded border border-zinc-300 bg-white px-2 py-1.5 text-xs text-zinc-900"
-              >
-                <option value="domain_registrar">Domain Registrar</option>
-                <option value="hosting_provider">Hosting Provider</option>
-                <option value="intermediary_isp">Intermediary / ISP</option>
-                <option value="social_platform">Social Platform</option>
-                <option value="payment_aggregator">Payment Aggregator</option>
-              </select>
-              <input
-                type="text"
-                value={recipientName}
-                onChange={(e) => setRecipientName(e.target.value)}
-                placeholder="Intermediary / Grievance Officer"
-                className="rounded border border-zinc-300 px-2.5 py-1.5 text-xs text-zinc-900"
-              />
-              <input
-                type="text"
-                value={complianceDeadline}
-                onChange={(e) => setComplianceDeadline(e.target.value)}
-                placeholder="Deadline (optional)"
-                className="rounded border border-zinc-300 px-2.5 py-1.5 text-xs text-zinc-900"
-              />
-            </div>
-
-            <button
-              type="button"
-              disabled={noticeBusy || !complaint.latest_verification || currentUser?.role === 'viewer'}
-              onClick={async () => {
-                setNoticeBusy(true);
-                setNoticeError(null);
-                try {
-                  const targets = complaint.indicators
-                    .filter((i) => i.indicator_type === 'url' || i.indicator_type === 'domain')
-                    .map((i) => i.normalized_value);
-                  const created = await apiClient.createNoticeDraft(complaint.id, {
-                    recipient_type: recipientType,
-                    recipient_name: recipientName,
-                    target_indicators: targets,
-                    compliance_deadline: complianceDeadline || undefined,
-                    custom_text: editedNoticeText.trim() || undefined,
-                  });
-                  setEditedNoticeText(created.draft_text);
-                  await loadDetail();
-                } catch (err) {
-                  setNoticeError(err instanceof Error ? err.message : 'Failed to draft notice.');
-                } finally {
-                  setNoticeBusy(false);
-                }
-              }}
-              className="rounded-md bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:bg-zinc-300"
-            >
-              {noticeBusy
-                ? 'Generating Draft...'
-                : complaint.notices.length > 0
-                  ? 'Save New Draft Version'
-                  : 'Generate Section 79(3)(b) Draft'}
-            </button>
-
-            {complaint.notices.length > 0 && (
-              <div className="space-y-3 border-t border-zinc-100 pt-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-zinc-900">
-                    Latest: v{complaint.notices[0].version_number} ({complaint.notices[0].status})
-                  </span>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => apiClient.downloadNotice(complaint.notices[0].id, 'pdf')}
-                      className="rounded border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 hover:bg-zinc-50"
-                    >
-                      Download PDF
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => apiClient.downloadNotice(complaint.notices[0].id, 'docx')}
-                      className="rounded border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-800 hover:bg-zinc-50"
-                    >
-                      Download DOCX
-                    </button>
-                    {complaint.notices[0].status !== 'officer_approved' && (
-                      <button
-                        type="button"
-                        disabled={currentUser?.role === 'viewer'}
-                        onClick={async () => {
-                          await apiClient.approveNotice(complaint.notices[0].id);
-                          await loadDetail();
-                        }}
-                        className="rounded bg-emerald-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-800"
-                      >
-                        Approve Notice
-                      </button>
-                    )}
+            {latestInsp && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-2.5">
+                  <h3 className="text-sm font-semibold text-[#111827]">What is on the page</h3>
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="bg-white border border-[#e5dec9] rounded p-2.5">
+                      <div className="text-[#5c6370]">Forms / Registration</div>
+                      <div className="font-semibold mt-0.5">{latestInsp.detected_forms.length} detected</div>
+                    </div>
+                    <div className="bg-white border border-[#e5dec9] rounded p-2.5">
+                      <div className="text-[#5c6370]">Login fields</div>
+                      <div className="font-semibold mt-0.5">{latestInsp.login_fields.length} detected</div>
+                    </div>
+                    <div className="bg-white border border-[#e5dec9] rounded p-2.5">
+                      <div className="text-[#5c6370]">Payment sections</div>
+                      <div className="font-semibold mt-0.5">{latestInsp.payment_sections.length} detected</div>
+                    </div>
+                    <div className="bg-white border border-[#e5dec9] rounded p-2.5">
+                      <div className="text-[#5c6370]">Suspicious claims</div>
+                      <div className="font-semibold mt-0.5">{latestInsp.suspicious_claims.length} detected</div>
+                    </div>
                   </div>
                 </div>
-                <textarea
-                  rows={8}
-                  value={editedNoticeText || complaint.notices[0].draft_text}
-                  onChange={(e) => setEditedNoticeText(e.target.value)}
-                  className="w-full rounded border border-zinc-300 bg-zinc-50 p-3 font-mono text-[11px] text-zinc-800"
-                />
-                <div className="text-[11px] text-zinc-500">
-                  Total versions preserved: {complaint.notices.length}
+
+                <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5">
+                  <h3 className="text-sm font-semibold text-[#111827] mb-2">Text on the page</h3>
+                  <div className="bg-white border border-[#e5dec9] rounded p-3 text-xs text-[#111827] max-h-48 overflow-y-auto whitespace-pre-wrap">
+                    {latestInsp.visible_text || 'No visible page text captured.'}
+                  </div>
                 </div>
               </div>
             )}
           </div>
-        </div>
-      )}
+        )}
+
+        {/* STEP 3 — WHO RUNS IT */}
+        {activeStep === 'who' && (
+          <div className="space-y-5">
+            <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-[#111827]">
+                  Domain, hosting, SSL, and threat intelligence
+                </h2>
+                <p className="text-xs text-[#5c6370]">
+                  Query public RDAP/DNS/SSL records and configured blacklist sources.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={domainInput}
+                  onChange={(e) => setDomainInput(e.target.value)}
+                  placeholder="example.in"
+                  className="px-3 py-1.5 text-xs bg-white border border-[#e5dec9] rounded font-mono w-56"
+                />
+                <button
+                  type="button"
+                  disabled={!domainInput.trim() || busyAction === 'enrich'}
+                  onClick={() =>
+                    runAction(
+                      'enrich',
+                      async () => {
+                        await apiClient.enrichDomain(detail.id, domainInput.trim(), true);
+                      },
+                      'Domain intelligence refreshed.'
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#111827] text-white rounded disabled:opacity-50"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{busyAction === 'enrich' ? 'Checking...' : 'Check domain'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+              {/* Registration */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#5c6370] mb-3">
+                  Registration
+                </h3>
+                <dl className="space-y-2 text-xs">
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Domain</dt>
+                    <dd className="font-mono text-[#111827]">{latestDom?.domain_name || '—'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Registrar</dt>
+                    <dd className="text-[#111827] text-right">{latestDom?.registrar || 'Unknown'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Created</dt>
+                    <dd className="text-[#111827]">{latestDom?.creation_date || 'Unknown'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Expires</dt>
+                    <dd className="text-[#111827]">{latestDom?.expiry_date || 'Unknown'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Age</dt>
+                    <dd className="text-[#111827]">
+                      {latestDom?.domain_age_days != null ? `${latestDom.domain_age_days} days` : 'Unknown'}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+
+              {/* Server and hosting */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#5c6370] mb-3 flex items-center gap-1.5">
+                  <Server className="w-3.5 h-3.5" />
+                  <span>Server and hosting</span>
+                </h3>
+                <dl className="space-y-2 text-xs">
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Hosting IP</dt>
+                    <dd className="font-mono text-[#111827]">{latestDom?.hosting_ip || 'Unknown'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Provider</dt>
+                    <dd className="text-[#111827] text-right">{latestDom?.hosting_provider || 'Unknown'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">ASN</dt>
+                    <dd className="font-mono text-[#111827]">{latestDom?.asn || 'Unknown'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">CDN / Proxy</dt>
+                    <dd className="text-[#111827]">
+                      {latestDom?.cdn_proxy_indicators?.join(', ') || 'None detected'}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+
+              {/* Security certificate (SSL) */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#5c6370] mb-3">
+                  Security certificate (SSL)
+                </h3>
+                <dl className="space-y-2 text-xs">
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">HTTPS</dt>
+                    <dd className="text-[#111827]">
+                      {latestDom?.https_available === true
+                        ? 'Available'
+                        : latestDom?.https_available === false
+                        ? 'Unavailable'
+                        : 'Not checked'}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Issuer</dt>
+                    <dd className="text-[#111827] text-right">{latestDom?.ssl_issuer || 'Unknown'}</dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#5c6370]">Valid to</dt>
+                    <dd className="text-[#111827]">{latestDom?.ssl_valid_to || 'Unknown'}</dd>
+                  </div>
+                  {latestDom?.ssl_error && (
+                    <div className="text-[11px] text-red-700 pt-1">{latestDom.ssl_error}</div>
+                  )}
+                </dl>
+              </div>
+            </div>
+
+            {/* Local Intel + Blacklist Check */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+                <h3 className="text-sm font-semibold text-[#111827]">
+                  Past records &amp; local intelligence
+                </h3>
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <select
+                    value={intelType}
+                    onChange={(e) => setIntelType(e.target.value)}
+                    className="px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                  >
+                    <option value="domain">Domain</option>
+                    <option value="url">URL</option>
+                    <option value="upi">UPI ID</option>
+                    <option value="phone">Phone</option>
+                  </select>
+                  <select
+                    value={intelStatus}
+                    onChange={(e) => setIntelStatus(e.target.value)}
+                    className="px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                  >
+                    <option value="new">New</option>
+                    <option value="previously_reported">Previously Reported</option>
+                    <option value="blacklisted">Blacklisted</option>
+                    <option value="under_monitoring">Under Monitoring</option>
+                    <option value="previously_actioned">Previously Actioned</option>
+                    <option value="whitelisted_benign">Whitelisted / Benign</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={intelVal}
+                    onChange={(e) => setIntelVal(e.target.value)}
+                    placeholder="Indicator value"
+                    className="col-span-2 px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={intelSource}
+                    onChange={(e) => setIntelSource(e.target.value)}
+                    placeholder="Source"
+                    className="px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                  />
+                  <input
+                    type="text"
+                    value={intelReason}
+                    onChange={(e) => setIntelReason(e.target.value)}
+                    placeholder="Reason / reference"
+                    className="px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={!intelVal.trim() || busyAction === 'intel'}
+                  onClick={() =>
+                    runAction(
+                      'intel',
+                      async () => {
+                        await saveLocalIntelligence({
+                          indicator_type: intelType,
+                          normalized_value: intelVal.trim(),
+                          status: intelStatus,
+                          source: intelSource.trim() || 'Officer Manual Entry',
+                          reason: intelReason.trim() || undefined,
+                        });
+                      },
+                      'Local intelligence record saved.'
+                    )
+                  }
+                  className="px-3 py-1.5 text-xs font-medium bg-[#111827] text-white rounded disabled:opacity-50"
+                >
+                  Save local intelligence status
+                </button>
+              </div>
+
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+                <h3 className="text-sm font-semibold text-[#111827]">
+                  Blacklist check ({detail.blacklist_lookups.length})
+                </h3>
+                {detail.blacklist_lookups.length === 0 ? (
+                  <p className="text-xs text-[#5c6370]">
+                    No blacklist lookups recorded yet. Run &ldquo;Check domain&rdquo; above.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-56 overflow-y-auto">
+                    {detail.blacklist_lookups.map((b) => (
+                      <div
+                        key={b.id}
+                        className="bg-white border border-[#e5dec9] rounded p-2.5 text-xs flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="font-medium text-[#111827]">{b.source_name}</div>
+                          <div className="text-[11px] text-[#5c6370]">
+                            {b.indicator_value} · {b.reported_category || b.raw_status || '—'}
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-[#f5efe6] border border-[#e5dec9]">
+                          {b.outcome.replace(/_/g, ' ')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 4 — MONEY */}
+        {activeStep === 'money' && (
+          <div className="space-y-5">
+            {/* 14 Payment Method Pills */}
+            <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5">
+              <h2 className="text-sm font-semibold text-[#111827] mb-3 flex items-center gap-2">
+                <CreditCard className="w-4 h-4 text-[#ea580c]" />
+                <span>Payment methods detected</span>
+              </h2>
+              <div className="flex flex-wrap gap-2">
+                {PAYMENT_MODE_PILLS.map((mode) => {
+                  const detected = latestPay?.detected_modes.some(
+                    (m) => m.toLowerCase().includes(mode.toLowerCase().split('/')[0])
+                  );
+                  return (
+                    <span
+                      key={mode}
+                      className={`text-xs px-2.5 py-1 rounded border ${
+                        detected
+                          ? 'bg-orange-100 border-orange-300 text-[#ea580c] font-medium'
+                          : 'bg-white border-[#e5dec9] text-[#5c6370]'
+                      }`}
+                    >
+                      {mode}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              {/* Payment Summary & Manual Entry */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-[#111827]">Payment summary</h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddTx(!showAddTx)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-[#111827] text-white rounded"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add payment record</span>
+                  </button>
+                </div>
+
+                <div className="bg-white border border-[#e5dec9] rounded p-3 text-xs space-y-1.5">
+                  <div className="flex justify-between">
+                    <span className="text-[#5c6370]">Payment risk score</span>
+                    <span className="font-semibold text-[#111827]">
+                      {latestPay?.payment_risk_score != null
+                        ? `${Math.round(latestPay.payment_risk_score)} / 100 (${latestPay.risk_level})`
+                        : latestPay?.risk_level || 'Not assessed'}
+                    </span>
+                  </div>
+                  {latestPay?.data_availability_note && (
+                    <p className="text-[11px] text-[#5c6370] pt-1">
+                      {latestPay.data_availability_note}
+                    </p>
+                  )}
+                </div>
+
+                {showAddTx && (
+                  <div className="bg-white border border-[#e5dec9] rounded p-3 space-y-2.5 text-xs">
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={txMethod}
+                        onChange={(e) => setTxMethod(e.target.value)}
+                        className="px-2 py-1.5 border border-[#e5dec9] rounded"
+                      >
+                        {PAYMENT_MODE_PILLS.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={txGateway}
+                        onChange={(e) => setTxGateway(e.target.value)}
+                        placeholder="Gateway (e.g. Razorpay)"
+                        className="px-2 py-1.5 border border-[#e5dec9] rounded"
+                      />
+                      <input
+                        type="text"
+                        value={txIdentifier}
+                        onChange={(e) => setTxIdentifier(e.target.value)}
+                        placeholder="UPI ID / Account / Wallet"
+                        className="px-2 py-1.5 border border-[#e5dec9] rounded font-mono"
+                      />
+                      <input
+                        type="number"
+                        value={txAmount}
+                        onChange={(e) => setTxAmount(e.target.value)}
+                        placeholder="Amount (INR)"
+                        className="px-2 py-1.5 border border-[#e5dec9] rounded"
+                      />
+                      <input
+                        type="text"
+                        value={txRef}
+                        onChange={(e) => setTxRef(e.target.value)}
+                        placeholder="UTR / Transaction Ref"
+                        className="col-span-2 px-2 py-1.5 border border-[#e5dec9] rounded font-mono"
+                      />
+                    </div>
+                    <div className="flex items-center gap-4">
+                      <label className="inline-flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={txAnon}
+                          onChange={(e) => setTxAnon(e.target.checked)}
+                        />
+                        <span>Anonymous transfer</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={txSuspicious}
+                          onChange={(e) => setTxSuspicious(e.target.checked)}
+                        />
+                        <span>Suspicious payment</span>
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyAction === 'add-tx'}
+                      onClick={() =>
+                        runAction(
+                          'add-tx',
+                          async () => {
+                            await apiClient.addTransaction(detail.id, {
+                              payment_method: txMethod,
+                              payment_gateway: txGateway || undefined,
+                              identifier_value: txIdentifier || undefined,
+                              amount_inr: txAmount ? Number(txAmount) : undefined,
+                              transaction_ref: txRef || undefined,
+                              is_anonymous_transfer: txAnon,
+                              is_suspicious_payment: txSuspicious,
+                            });
+                            setShowAddTx(false);
+                            setTxIdentifier('');
+                            setTxAmount('');
+                            setTxRef('');
+                          },
+                          'Transaction record saved.'
+                        )
+                      }
+                      className="px-3 py-1.5 bg-[#111827] text-white rounded font-medium"
+                    >
+                      Save transaction
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Payment Proof */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+                <h3 className="text-sm font-semibold text-[#111827]">Payment proof</h3>
+                {latestPay && (latestPay.extracted_identifiers.length > 0 || latestPay.verified_transactions.length > 0) ? (
+                  <div className="space-y-2 text-xs">
+                    {latestPay.extracted_identifiers.map((item, i) => (
+                      <div
+                        key={i}
+                        className="bg-white border border-[#e5dec9] rounded p-2.5 flex items-center justify-between"
+                      >
+                        <div>
+                          <div className="font-mono text-[#111827]">{item.normalized_value}</div>
+                          <div className="text-[11px] text-[#5c6370]">
+                            {item.sub_type} · {item.source_field}
+                          </div>
+                        </div>
+                        <span className="text-[11px] px-2 py-0.5 rounded bg-[#f5efe6] border border-[#e5dec9]">
+                          {item.record_kind}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#5c6370]">
+                    No payment identifiers or transactions recorded yet. Run investigation analysis or add a payment record.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Payment Warning Signs Checked */}
+            <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5">
+              <h3 className="text-sm font-semibold text-[#111827] mb-3">
+                Payment warning signs checked ({latestPay?.red_flags.length ?? 0})
+              </h3>
+              {latestPay?.red_flags && latestPay.red_flags.length > 0 ? (
+                <div className="space-y-2">
+                  {latestPay.red_flags.map((rf) => (
+                    <div
+                      key={rf.rule_code}
+                      className="bg-white border border-[#e5dec9] rounded p-3 text-xs flex items-start justify-between gap-3"
+                    >
+                      <div>
+                        <div className="font-semibold text-[#111827]">{rf.title}</div>
+                        <p className="text-[#5c6370] mt-0.5">{rf.explanation}</p>
+                      </div>
+                      <span className="shrink-0 font-semibold text-red-700 bg-red-50 border border-red-200 px-2 py-0.5 rounded">
+                        +{rf.weight} pts
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-[#5c6370]">
+                  No payment warning signs triggered.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* STEP 5 — RISK */}
+        {activeStep === 'risk' && (
+          <div className="space-y-5">
+            {!latestRisk ? (
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-6 text-xs text-[#5c6370]">
+                No risk assessment has been run yet. Click &ldquo;Run investigation analysis&rdquo; in the header above.
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                  <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-4">
+                    <div className="text-[11px] text-[#5c6370]">Preliminary score</div>
+                    <div className="text-2xl font-semibold text-[#111827] mt-1">
+                      {latestRisk.overall_score != null ? `${Math.round(latestRisk.overall_score)} / 100` : '—'}
+                    </div>
+                    <div className="text-xs font-medium text-[#ea580c] mt-0.5">
+                      {latestRisk.risk_level || 'Insufficient Data'}
+                    </div>
+                  </div>
+                  <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-4">
+                    <div className="text-[11px] text-[#5c6370]">Suggested fraud category</div>
+                    <div className="text-base font-semibold text-[#111827] mt-1">
+                      {latestRisk.fraud_type || 'Undetermined'}
+                    </div>
+                    <div className="text-[11px] text-[#5c6370] mt-1">
+                      {latestRisk.classification_explanation || '—'}
+                    </div>
+                  </div>
+                  <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-4">
+                    <div className="text-[11px] text-[#5c6370]">AI interpretation</div>
+                    <div className="text-xs text-[#111827] mt-1">
+                      {latestRisk.llm_available
+                        ? latestRisk.llm_summary
+                        : 'Local AI model not configured — deterministic rule scoring only.'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Warning signs found + Agree? checkboxes */}
+                <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-[#111827]">
+                      Warning signs found
+                    </h3>
+                    <button
+                      type="button"
+                      disabled={busyAction === 'save-flags'}
+                      onClick={() =>
+                        runAction(
+                          'save-flags',
+                          async () => {
+                            await apiClient.updateRiskFlagDecisions(detail.id, flagDecisions);
+                          },
+                          'Warning sign review saved.'
+                        )
+                      }
+                      className="px-3 py-1.5 text-xs font-medium bg-[#111827] text-white rounded"
+                    >
+                      Save flag review
+                    </button>
+                  </div>
+
+                  <div className="overflow-x-auto border border-[#e5dec9] rounded bg-white">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className="border-b border-[#e5dec9] bg-[#f5efe6]/60 text-[#5c6370]">
+                          <th className="py-2 px-3 font-medium">Factor / Warning sign</th>
+                          <th className="py-2 px-3 font-medium">Explanation</th>
+                          <th className="py-2 px-3 font-medium">Points</th>
+                          <th className="py-2 px-3 font-medium text-right">Agree?</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#e5dec9]">
+                        {(latestRisk.factor_contributions || []).map((fc) => {
+                          const checked = flagDecisions[fc.factor] ?? true;
+                          return (
+                            <tr key={fc.factor}>
+                              <td className="py-2 px-3 font-medium text-[#111827]">{fc.factor}</td>
+                              <td className="py-2 px-3 text-[#5c6370]">{fc.rationale}</td>
+                              <td className="py-2 px-3 font-mono">{fc.points}</td>
+                              <td className="py-2 px-3 text-right">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setFlagDecisions((prev) => ({
+                                      ...prev,
+                                      [fc.factor]: e.target.checked,
+                                    }))
+                                  }
+                                />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Also checked + Thresholds */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                  <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-2 text-xs">
+                    <h3 className="text-sm font-semibold text-[#111827]">Also checked</h3>
+                    <div>
+                      <span className="font-medium text-emerald-800">Positive / reassuring: </span>
+                      <span className="text-[#5c6370]">
+                        {latestRisk.positive_indicators?.join('; ') || 'None recorded'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-medium text-amber-800">Missing information: </span>
+                      <span className="text-[#5c6370]">
+                        {latestRisk.missing_information?.join('; ') || 'None'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5">
+                    <h3 className="text-sm font-semibold text-[#111827] mb-2">Risk thresholds</h3>
+                    <div className="grid grid-cols-4 gap-2 text-center text-xs">
+                      <div className="p-2 rounded bg-emerald-50 border border-emerald-200 text-emerald-900">
+                        <div className="font-semibold">Low</div>
+                        <div className="text-[11px]">0–29</div>
+                      </div>
+                      <div className="p-2 rounded bg-amber-50 border border-amber-200 text-amber-900">
+                        <div className="font-semibold">Medium</div>
+                        <div className="text-[11px]">30–59</div>
+                      </div>
+                      <div className="p-2 rounded bg-orange-50 border border-orange-200 text-orange-900">
+                        <div className="font-semibold">High</div>
+                        <div className="text-[11px]">60–84</div>
+                      </div>
+                      <div className="p-2 rounded bg-red-50 border border-red-200 text-red-900">
+                        <div className="font-semibold">Critical</div>
+                        <div className="text-[11px]">85–100</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* STEP 6 — DECIDE */}
+        {activeStep === 'decide' && (
+          <div className="space-y-5">
+            {/* 5-Stage Workflow Bar */}
+            <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-4">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                {[
+                  { n: 1, label: '1. You check' },
+                  { n: 2, label: '2. Admin reviews' },
+                  { n: 3, label: '3. Approved or sent back' },
+                  { n: 4, label: '4. Notice released' },
+                  { n: 5, label: '5. Website watched' },
+                ].map((st) => (
+                  <div
+                    key={st.n}
+                    className={`px-3 py-2 rounded border text-center font-medium ${
+                      wfStage >= st.n
+                        ? 'bg-[#0d1424] text-white border-[#0d1424]'
+                        : 'bg-white text-[#5c6370] border-[#e5dec9]'
+                    }`}
+                  >
+                    {st.label}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              {/* Your decision */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-3">
+                <h2 className="text-sm font-semibold text-[#111827] flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-[#ea580c]" />
+                  <span>Your decision</span>
+                </h2>
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="block text-[#5c6370] mb-1">Action</label>
+                    <select
+                      value={actionType}
+                      onChange={(e) => setActionType(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                    >
+                      <option value="accept_ai">Accept AI suggestion</option>
+                      <option value="modify_classification">Modify classification</option>
+                      <option value="reject_classification">Reject AI suggestion</option>
+                      <option value="further_examination">Further examination</option>
+                      <option value="benign_false_positive">Benign / False positive</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[#5c6370] mb-1">Outcome</label>
+                    <select
+                      value={decision}
+                      onChange={(e) => setDecision(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                    >
+                      <option value="confirmed_fraud">Confirmed fraud</option>
+                      <option value="suspicious_monitor">Suspicious — monitor</option>
+                      <option value="needs_more_info">Needs more info</option>
+                      <option value="false_positive">False positive</option>
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[#5c6370] mb-1">Final classification</label>
+                    <select
+                      value={finalCategory}
+                      onChange={(e) => setFinalCategory(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                    >
+                      {(riskConfig?.fraud_categories || [
+                        { code: 'phishing', label: 'Phishing' },
+                        { code: 'fake_government', label: 'Fake government website' },
+                        { code: 'fake_banking', label: 'Fake banking / financial service' },
+                        { code: 'fake_investment', label: 'Fake investment / trading' },
+                        { code: 'fraudulent_payment', label: 'Fraudulent payment activity' },
+                        { code: 'suspicious_undetermined', label: 'Suspicious — undetermined' },
+                        { code: 'benign', label: 'Benign / legitimate' },
+                      ]).map((cat) => (
+                        <option key={cat.code} value={cat.code}>
+                          {cat.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[#5c6370] mb-1">Reason &amp; remarks *</label>
+                    <textarea
+                      rows={3}
+                      value={remarks}
+                      onChange={(e) => setRemarks(e.target.value)}
+                      placeholder="Document your verified findings and justification..."
+                      className="w-full px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[#5c6370] mb-1">Recommended next action</label>
+                    <input
+                      type="text"
+                      value={recommendedAction}
+                      onChange={(e) => setRecommendedAction(e.target.value)}
+                      placeholder="e.g. Issue Section 79(3)(b) takedown notice to registrar"
+                      className="w-full px-2.5 py-1.5 bg-white border border-[#e5dec9] rounded"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={!remarks.trim() || busyAction === 'submit-admin'}
+                    onClick={() =>
+                      runAction(
+                        'submit-admin',
+                        async () => {
+                          await submitVerification(detail.id, {
+                            officer_name: currentUser?.full_name || 'Officer',
+                            action_type: actionType,
+                            decision,
+                            final_category: finalCategory,
+                            decision_reason: decisionReason || remarks,
+                            recommended_action: recommendedAction || undefined,
+                            remarks: remarks.trim(),
+                            submit_to_admin: true,
+                          });
+                        },
+                        'Case verified and sent to Admin for approval.'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#111827] hover:bg-[#1f2937] text-white rounded disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5 text-[#ea580c]" />
+                    <span>Send to Admin for approval</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!remarks.trim() || busyAction === 'save-later'}
+                    onClick={() =>
+                      runAction(
+                        'save-later',
+                        async () => {
+                          await submitVerification(detail.id, {
+                            officer_name: currentUser?.full_name || 'Officer',
+                            action_type: actionType,
+                            decision: 'needs_more_info',
+                            final_category: finalCategory,
+                            decision_reason: decisionReason || remarks,
+                            recommended_action: recommendedAction || undefined,
+                            remarks: remarks.trim(),
+                            submit_to_admin: false,
+                          });
+                        },
+                        'Draft verification saved.'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-white border border-[#e5dec9] hover:bg-[#f5efe6] text-[#111827] rounded disabled:opacity-50"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>Save and finish later</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Proof and action: Section 79(3)(b) Draft & Watch List */}
+              <div className="bg-[#fcfaf5] border border-[#e5dec9] rounded-md p-5 space-y-4">
+                <h2 className="text-sm font-semibold text-[#111827]">Proof and action</h2>
+
+                <div className="bg-white border border-[#e5dec9] rounded p-3 space-y-2.5 text-xs">
+                  <div className="font-medium text-[#111827]">Draft Section 79(3)(b) Notice</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={noticeRecipientType}
+                      onChange={(e) => setNoticeRecipientType(e.target.value)}
+                      className="px-2 py-1.5 border border-[#e5dec9] rounded"
+                    >
+                      <option value="domain_registrar">Domain Registrar</option>
+                      <option value="hosting_provider">Hosting Provider</option>
+                      <option value="intermediary_platform">Intermediary Platform</option>
+                      <option value="payment_gateway">Payment Gateway</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={noticeRecipientName}
+                      onChange={(e) => setNoticeRecipientName(e.target.value)}
+                      placeholder="Recipient / Grievance Officer"
+                      className="px-2 py-1.5 border border-[#e5dec9] rounded"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={noticeDeadline}
+                    onChange={(e) => setNoticeDeadline(e.target.value)}
+                    placeholder="Compliance deadline (e.g. 48 hours)"
+                    className="w-full px-2 py-1.5 border border-[#e5dec9] rounded"
+                  />
+                  <textarea
+                    rows={2}
+                    value={noticeCustomText}
+                    onChange={(e) => setNoticeCustomText(e.target.value)}
+                    placeholder="Optional custom notice text (leave blank to auto-draft from verified findings)"
+                    className="w-full px-2 py-1.5 border border-[#e5dec9] rounded"
+                  />
+                  <button
+                    type="button"
+                    disabled={busyAction === 'draft-notice'}
+                    onClick={() =>
+                      runAction(
+                        'draft-notice',
+                        async () => {
+                          await apiClient.createNoticeDraft(detail.id, {
+                            recipient_type: noticeRecipientType,
+                            recipient_name: noticeRecipientName,
+                            target_indicators: detail.indicators.map((i) => i.normalized_value).slice(0, 5),
+                            compliance_deadline: noticeDeadline,
+                            custom_text: noticeCustomText.trim() || undefined,
+                          });
+                        },
+                        'Section 79(3)(b) notice draft generated.'
+                      )
+                    }
+                    className="px-3 py-1.5 bg-[#111827] text-white rounded font-medium"
+                  >
+                    Generate notice draft
+                  </button>
+
+                  {detail.notices.length > 0 && (
+                    <div className="pt-2 border-t border-[#e5dec9] space-y-1.5">
+                      {detail.notices.map((n) => (
+                        <div key={n.id} className="flex items-center justify-between text-xs">
+                          <span>
+                            v{n.version_number} ·{' '}
+                            <span className="font-medium">
+                              {n.status === 'officer_approved' ? 'Approved' : 'DRAFT'}
+                            </span>
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => apiClient.downloadNotice(n.id, 'pdf')}
+                              className="text-[#ea580c] hover:underline"
+                            >
+                              PDF
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => apiClient.downloadNotice(n.id, 'docx')}
+                              className="text-[#ea580c] hover:underline"
+                            >
+                              DOCX
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Add to Watch List */}
+                <div className="bg-white border border-[#e5dec9] rounded p-3 flex items-center justify-between text-xs">
+                  <div>
+                    <div className="font-medium text-[#111827]">Watch list monitoring</div>
+                    <div className="text-[#5c6370]">
+                      {hasMonitoring
+                        ? 'Active on Watch List'
+                        : 'Monitor domain/URL for DNS, SSL, or content changes'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyAction === 'watch'}
+                    onClick={() =>
+                      runAction(
+                        'watch',
+                        async () => {
+                          await apiClient.createMonitoring({
+                            complaint_id: detail.id,
+                            domain_name: domainInput || undefined,
+                            target_url: inspectUrl || undefined,
+                            frequency_hours: 24,
+                          });
+                        },
+                        'Added to Watch List.'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#f5efe6] border border-[#e5dec9] hover:bg-[#e5dec9]/60 rounded font-medium text-[#111827]"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>{hasMonitoring ? 'Active' : 'Watch website'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

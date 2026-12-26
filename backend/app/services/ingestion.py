@@ -189,6 +189,8 @@ def process_upload_batch(
             file_size_bytes=len(content),
             total_rows=len(rows),
             processing_status="processing",
+            detected_headers=headers,
+            mapped_columns=col_map,
         )
         db.add(batch)
         db.flush()

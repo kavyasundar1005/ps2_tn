@@ -64,6 +64,8 @@ class UploadBatch(Base):
     duplicate_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     processing_status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
     error_details: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    detected_headers: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    mapped_columns: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -89,6 +91,10 @@ class Complaint(Base):
     raw_row_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     upload_batch_id: Mapped[str] = mapped_column(ForeignKey("upload_batches.id"), nullable=False, index=True)
     processing_status: Mapped[str] = mapped_column(String(32), default="new", nullable=False, index=True)
+    admin_review_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    admin_comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    admin_reviewed_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    admin_reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -128,6 +134,7 @@ class ComplaintIndicator(Base):
     source_text_excerpt: Mapped[str] = mapped_column(Text, nullable=False)
     raw_matched_value: Mapped[str] = mapped_column(Text, nullable=False)
     extraction_method: Mapped[str] = mapped_column(String(32), default="regex_pattern", nullable=False)
+    officer_status: Mapped[str] = mapped_column(String(32), default="unreviewed", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     complaint: Mapped[Complaint] = relationship(back_populates="indicator_links")
@@ -323,6 +330,8 @@ class RiskRuleConfig(Base):
     overall_weights: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     thresholds: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     fraud_categories: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    warning_sign_points: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    payment_indicators: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -371,6 +380,7 @@ class RiskAssessment(Base):
     llm_format: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     llm_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     provenance_breakdown: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    officer_flag_decisions: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     action_recommended: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     assessed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -473,4 +483,16 @@ class AuditLog(Base):
     entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
     entity_id: Mapped[str] = mapped_column(String(64), nullable=False)
     details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class BlacklistSource(Base):
+    __tablename__ = "blacklist_sources"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    source_type: Mapped[str] = mapped_column(String(32), default="domain", nullable=False)
+    api_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    requires_key: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

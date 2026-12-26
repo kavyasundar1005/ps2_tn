@@ -54,6 +54,9 @@ export interface BackendUploadBatch {
     type: 'invalid' | 'duplicate';
     message: string;
   }[];
+  detected_headers?: string[] | null;
+  mapped_columns?: Record<string, string> | null;
+  extraction_counts?: Record<string, number>;
   created_at: string;
 }
 
@@ -144,6 +147,16 @@ export interface BackendComplaintSummary {
   amount_lost_inr: number | null;
   narrative_text: string;
   processing_status: string;
+  admin_review_status?: string | null;
+  admin_comment?: string | null;
+  admin_reviewed_by?: string | null;
+  admin_reviewed_at?: string | null;
+  primary_indicator?: string | null;
+  looks_like_domain?: string | null;
+  seen_before?: boolean;
+  risk_level?: string | null;
+  overall_score?: number | null;
+  fraud_type?: string | null;
   indicator_count: number;
   correlation_count: number;
   latest_verification: BackendVerification | null;
@@ -153,6 +166,7 @@ export interface BackendComplaintSummary {
 
 export interface BackendIndicator {
   id: string;
+  link_id?: string;
   indicator_type: string;
   sub_type: string;
   raw_value: string;
@@ -160,6 +174,7 @@ export interface BackendIndicator {
   source_field: string;
   source_text_excerpt: string;
   extraction_method: string;
+  officer_status?: string;
   validation_status: string;
   confidence: number;
   local_intel_status: string;
@@ -233,10 +248,13 @@ export interface BackendCorrelation {
   target_complaint_id: string | null;
   target_ack_no: string;
   target_district: string | null;
+  source_indicator: string;
   shared_indicator: string;
   indicator_type: string;
   match_quality: 'exact' | 'approximate';
   match_reason: string;
+  match_label: string;
+  similarity_note: string | null;
   source_field: string;
   target_field: string;
   intel_status: string | null;
@@ -299,7 +317,72 @@ export interface BackendRiskAssessment {
   llm_model: string | null;
   llm_format: string | null;
   llm_summary: string | null;
+  officer_flag_decisions?: Record<string, boolean> | null;
   assessed_at: string | null;
+}
+
+export interface BackendAuditLog {
+  id: string;
+  actor_name: string;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BackendBlacklistSource {
+  id: string;
+  name: string;
+  source_type: string;
+  api_url: string | null;
+  is_enabled: boolean;
+  requires_key: boolean;
+  created_at: string;
+}
+
+export interface BackendDashboardSummary {
+  total_complaints: number;
+  investigations_in_progress: number;
+  awaiting_officer_review: number;
+  verified_count: number;
+  total_upload_batches: number;
+  total_indicators_extracted: number;
+  new_complaints_today: number;
+  websites_and_ids_found: number;
+  seen_before_count: number;
+  cases_to_check: number;
+  sent_back_by_admin: number;
+  waiting_for_admin: number;
+  website_changes: number;
+  open_cases_by_risk: Record<string, number>;
+  today_by_type: { category: string; count: number }[];
+  items_found_breakdown: Record<string, number>;
+  repeated_across_complaints: { item: string; value: string; seen_in: number }[];
+  latest_alerts: BackendMonitoringAlert[];
+}
+
+export interface BackendRiskRuleConfig {
+  id: string;
+  version: string;
+  is_active: boolean;
+  payment_weights: Record<string, number>;
+  overall_weights: Record<string, number>;
+  thresholds: Record<string, number>;
+  fraud_categories: { code: string; label: string }[];
+  warning_sign_points?: Record<string, number> | null;
+  payment_indicators?: string[] | null;
+  created_at: string;
+}
+
+export interface BackendUserListItem {
+  id: string;
+  email: string;
+  full_name: string;
+  designation: string | null;
+  role: string;
+  is_active: boolean;
+  created_at: string;
 }
 
 export interface BackendComplaintDetail extends BackendComplaintSummary {
@@ -320,6 +403,7 @@ export interface BackendComplaintDetail extends BackendComplaintSummary {
   risk_assessment_history: BackendRiskAssessment[];
   notices: BackendSection79Notice[];
   monitoring_records: BackendMonitoringRecord[];
+  case_history?: BackendAuditLog[];
 }
 
 export interface LocalIntelRecord {
@@ -361,6 +445,38 @@ export const apiClient = {
       headers: authHeaders(),
     });
     return handleJson<UserProfile>(res);
+  },
+
+  async getDashboard(): Promise<BackendDashboardSummary> {
+    const res = await fetch(`${API_BASE}/dashboard`, { headers: authHeaders() });
+    return handleJson<BackendDashboardSummary>(res);
+  },
+
+  async getRiskConfig(): Promise<BackendRiskRuleConfig> {
+    const res = await fetch(`${API_BASE}/risk-config`, { headers: authHeaders() });
+    return handleJson<BackendRiskRuleConfig>(res);
+  },
+
+  async updateRiskConfig(payload: {
+    version: string;
+    payment_weights: Record<string, number>;
+    overall_weights: Record<string, number>;
+    thresholds: Record<string, number>;
+    fraud_categories?: { code: string; label: string }[];
+    warning_sign_points?: Record<string, number>;
+    payment_indicators?: string[];
+  }): Promise<BackendRiskRuleConfig> {
+    const res = await fetch(`${API_BASE}/risk-config`, {
+      method: 'PUT',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return handleJson<BackendRiskRuleConfig>(res);
+  },
+
+  async listMonitoring(): Promise<BackendMonitoringRecord[]> {
+    const res = await fetch(`${API_BASE}/monitoring`, { headers: authHeaders() });
+    return handleJson<BackendMonitoringRecord[]>(res);
   },
 
   async listUploads(): Promise<BackendUploadBatch[]> {
@@ -407,6 +523,7 @@ export const apiClient = {
       confirmed_red_flags?: string[];
       rejected_red_flags?: string[];
       remarks: string;
+      submit_to_admin?: boolean;
     }
   ): Promise<BackendVerification> {
     const res = await fetch(`${API_BASE}/complaints/${id}/verify`, {
@@ -633,5 +750,141 @@ export const apiClient = {
       body: JSON.stringify(payload),
     });
     await handleJson(res);
+  },
+
+  async openLinkedCaseReportPdf(
+    complaintId: string,
+    opts?: { indicator?: string; matchType?: string; evidenceNote?: string }
+  ): Promise<void> {
+    const params = new URLSearchParams();
+    if (opts?.indicator) params.set('indicator', opts.indicator);
+    if (opts?.matchType) params.set('match_type', opts.matchType);
+    if (opts?.evidenceNote) params.set('evidence_note', opts.evidenceNote);
+    const qs = params.toString();
+    const res = await fetch(
+      `${API_BASE}/complaints/${complaintId}/linked-case-report${qs ? `?${qs}` : ''}`,
+      { headers: authHeaders() }
+    );
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(body.detail || `Unable to open linked case report (${res.status}).`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank', 'noopener,noreferrer');
+  },
+
+  async updateComplaintIndicator(
+    complaintId: string,
+    linkId: string,
+    payload: { officer_status?: string; corrected_value?: string }
+  ): Promise<{ id: string; officer_status: string }> {
+    const res = await fetch(`${API_BASE}/complaints/${complaintId}/indicators/${linkId}`, {
+      method: 'PATCH',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return handleJson(res);
+  },
+
+  async addComplaintIndicator(
+    complaintId: string,
+    payload: { indicator_type: string; value: string; source_field?: string }
+  ): Promise<{ link_id: string; indicator_id: string }> {
+    const res = await fetch(`${API_BASE}/complaints/${complaintId}/indicators`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return handleJson(res);
+  },
+
+  async updateRiskFlagDecisions(
+    complaintId: string,
+    decisions: Record<string, boolean>
+  ): Promise<{ risk_assessment_id: string; officer_flag_decisions: Record<string, boolean> }> {
+    const res = await fetch(`${API_BASE}/complaints/${complaintId}/risk-flags`, {
+      method: 'PATCH',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ decisions }),
+    });
+    return handleJson(res);
+  },
+
+  async submitAdminDecision(
+    complaintId: string,
+    payload: { decision: 'approve_release' | 'send_back'; comment?: string }
+  ): Promise<{ complaint_id: string; admin_review_status: string; approved_notice_id?: string | null }> {
+    const res = await fetch(`${API_BASE}/complaints/${complaintId}/admin-decision`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return handleJson(res);
+  },
+
+  async listBlacklistSources(): Promise<BackendBlacklistSource[]> {
+    const res = await fetch(`${API_BASE}/blacklist-sources`, { headers: authHeaders() });
+    return handleJson(res);
+  },
+
+  async createBlacklistSource(payload: {
+    name: string;
+    source_type: string;
+    api_url?: string;
+    is_enabled?: boolean;
+    requires_key?: boolean;
+  }): Promise<BackendBlacklistSource> {
+    const res = await fetch(`${API_BASE}/blacklist-sources`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return handleJson(res);
+  },
+
+  async toggleBlacklistSource(sourceId: string, isEnabled: boolean): Promise<BackendBlacklistSource> {
+    const res = await fetch(`${API_BASE}/blacklist-sources/${sourceId}?is_enabled=${isEnabled}`, {
+      method: 'PATCH',
+      headers: authHeaders(),
+    });
+    return handleJson(res);
+  },
+
+  async listUsers(): Promise<BackendUserListItem[]> {
+    const res = await fetch(`${API_BASE}/users`, { headers: authHeaders() });
+    return handleJson(res);
+  },
+
+  async createUser(payload: {
+    email: string;
+    password: string;
+    full_name: string;
+    designation?: string;
+    role: string;
+  }): Promise<BackendUserListItem> {
+    const res = await fetch(`${API_BASE}/users`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    return handleJson(res);
+  },
+
+  async listAuditLogs(limit = 100): Promise<BackendAuditLog[]> {
+    const res = await fetch(`${API_BASE}/audit-logs?limit=${limit}`, { headers: authHeaders() });
+    return handleJson(res);
+  },
+
+  async exportWatchList(fmt: 'csv' | 'xlsx'): Promise<void> {
+    const res = await fetch(`${API_BASE}/monitoring/export?fmt=${fmt}`, { headers: authHeaders() });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `watch_list.${fmt}`;
+    a.click();
+    URL.revokeObjectURL(url);
   },
 };

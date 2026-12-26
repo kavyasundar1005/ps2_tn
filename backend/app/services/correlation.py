@@ -80,16 +80,25 @@ def _correlate_single(
                 key = (tgt_cmp.id, src_ind.normalized_value, "exact")
                 if key not in seen_pairs:
                     seen_pairs.add(key)
+                    if src_ind.indicator_type in ("upi_id", "payment_link", "qr_code", "ifsc", "crypto_wallet", "bank_ref"):
+                        label = "Repeated payment identifier"
+                    elif src_ind.indicator_type in ("social_media", "telegram", "whatsapp"):
+                        label = "Repeated social media identifier"
+                    else:
+                        label = "Exact match"
                     results.append(
                         CorrelatedComplaintOut(
                             link_kind="complaint",
                             target_complaint_id=tgt_cmp.id,
                             target_ack_no=tgt_cmp.ncrp_ack_no,
                             target_district=tgt_cmp.state_district,
+                            source_indicator=src_ind.normalized_value,
                             shared_indicator=src_ind.normalized_value,
                             indicator_type=src_ind.sub_type,
                             match_quality="exact",
                             match_reason="exact_indicator_match",
+                            match_label=label,
+                            similarity_note="100%",
                             source_field=src.source_field,
                             target_field=tgt.source_field,
                             lead_note="Exact shared indicator — investigative lead only; not proof of common offender.",
@@ -117,10 +126,13 @@ def _correlate_single(
                                 target_complaint_id=tgt_cmp.id,
                                 target_ack_no=tgt_cmp.ncrp_ack_no,
                                 target_district=tgt_cmp.state_district,
-                                shared_indicator=f"{src_ind.normalized_value} ~ {tgt_ind.normalized_value}",
-                                indicator_type="Domain (PSL Root Match)",
+                                source_indicator=src_ind.normalized_value,
+                                shared_indicator=tgt_ind.normalized_value,
+                                indicator_type="Domain Names",
                                 match_quality="approximate",
                                 match_reason="psl_registered_domain_match",
+                                match_label="Similar / look-alike domain",
+                                similarity_note="Approximate (Shared Registered Domain)",
                                 source_field=src.source_field,
                                 target_field=tgt.source_field,
                                 lead_note=f"Approximate match on PSL registered domain '{src_reg}' — investigative lead only.",
@@ -136,10 +148,13 @@ def _correlate_single(
                                 target_complaint_id=tgt_cmp.id,
                                 target_ack_no=tgt_cmp.ncrp_ack_no,
                                 target_district=tgt_cmp.state_district,
-                                shared_indicator=f"{src_ind.normalized_value} ~ {tgt_ind.normalized_value}",
-                                indicator_type="Domain (TLD Variation)",
+                                source_indicator=src_ind.normalized_value,
+                                shared_indicator=tgt_ind.normalized_value,
+                                indicator_type="Domain Names",
                                 match_quality="approximate",
                                 match_reason="tld_variation",
+                                match_label="TLD variation",
+                                similarity_note="Approximate (TLD Variation)",
                                 source_field=src.source_field,
                                 target_field=tgt.source_field,
                                 lead_note=f"Approximate TLD variation on label '{src_label}' (.{src_suf} vs .{tgt_suf}) — lead only.",
@@ -157,10 +172,13 @@ def _correlate_single(
                                     target_complaint_id=tgt_cmp.id,
                                     target_ack_no=tgt_cmp.ncrp_ack_no,
                                     target_district=tgt_cmp.state_district,
-                                    shared_indicator=f"{src_ind.normalized_value} ~ {tgt_ind.normalized_value}",
-                                    indicator_type="Domain (Typo Variation)",
+                                    source_indicator=src_ind.normalized_value,
+                                    shared_indicator=tgt_ind.normalized_value,
+                                    indicator_type="Domain Names",
                                     match_quality="approximate",
                                     match_reason="typo_variation",
+                                    match_label="Typographical variation",
+                                    similarity_note=f"Approximate (Edit Distance {dist})",
                                     source_field=src.source_field,
                                     target_field=tgt.source_field,
                                     lead_note=f"Approximate typo variation (edit distance {dist}) — investigative lead only.",
@@ -188,6 +206,11 @@ def _correlate_single(
                         if is_hyphen_lookalike
                         else ("tld_variation" if is_tld_var else "typo_variation")
                     )
+                    label = (
+                        "Similar / look-alike domain"
+                        if is_hyphen_lookalike
+                        else ("TLD variation" if is_tld_var else "Typographical variation")
+                    )
                     key = (f"intel:{rec.id}", src_ind.normalized_value, reason)
                     if key not in seen_pairs:
                         seen_pairs.add(key)
@@ -197,10 +220,13 @@ def _correlate_single(
                                 target_complaint_id=None,
                                 target_ack_no=rec.reference or rec.source,
                                 target_district=None,
-                                shared_indicator=f"{src_ind.normalized_value} ~ {rec.normalized_value}",
-                                indicator_type="Intelligence Lookalike / Variation",
+                                source_indicator=src_ind.normalized_value,
+                                shared_indicator=rec.normalized_value,
+                                indicator_type="Domain Names",
                                 match_quality="approximate",
                                 match_reason=reason,
+                                match_label=label,
+                                similarity_note="Approximate (Intelligence Match)",
                                 source_field=src.source_field,
                                 target_field=rec.source,
                                 intel_status=rec.status,
@@ -278,10 +304,13 @@ def find_complaint_correlations(db: Session, complaint: Complaint) -> list[Corre
                                 target_complaint_id=target_cid,
                                 target_ack_no=target_ack,
                                 target_district=None,
-                                shared_indicator=f"{si_name} & {oi_name} -> {si.hosting_ip}",
+                                source_indicator=si_name,
+                                shared_indicator=f"{oi_name} ({si.hosting_ip})",
                                 indicator_type="Shared Hosting IP",
                                 match_quality="approximate",
                                 match_reason="shared_ip_address",
+                                match_label="Shared infrastructure",
+                                similarity_note="Indirect Infrastructure Lead",
                                 source_field="domain_intelligence",
                                 target_field="domain_intelligence",
                                 lead_note="Shared IP address only — may be shared CDN/hosting; not proof of common operator.",
@@ -295,10 +324,13 @@ def find_complaint_correlations(db: Session, complaint: Complaint) -> list[Corre
                                 target_complaint_id=target_cid,
                                 target_ack_no=target_ack,
                                 target_district=None,
-                                shared_indicator=f"{si_name} & {oi_name} -> {si.asn}",
+                                source_indicator=si_name,
+                                shared_indicator=f"{oi_name} ({si.asn})",
                                 indicator_type="Shared ASN / Hosting",
                                 match_quality="approximate",
                                 match_reason="shared_asn_hosting",
+                                match_label="Shared infrastructure",
+                                similarity_note="Indirect Infrastructure Lead",
                                 source_field="domain_intelligence",
                                 target_field="domain_intelligence",
                                 lead_note="Shared ASN/hosting provider — potential lead only; not proof of common operator.",
@@ -315,10 +347,13 @@ def find_complaint_correlations(db: Session, complaint: Complaint) -> list[Corre
                                 target_complaint_id=target_cid,
                                 target_ack_no=target_ack,
                                 target_district=None,
-                                shared_indicator=f"{si_name} & {oi_name} -> {sorted(common_ns)[0]}",
+                                source_indicator=si_name,
+                                shared_indicator=f"{oi_name} ({sorted(common_ns)[0]})",
                                 indicator_type="Shared Nameserver",
                                 match_quality="approximate",
                                 match_reason="shared_nameserver",
+                                match_label="Shared infrastructure",
+                                similarity_note="Indirect Infrastructure Lead",
                                 source_field="domain_intelligence",
                                 target_field="domain_intelligence",
                                 lead_note="Shared DNS nameserver — potential infrastructure relationship requiring investigation.",
@@ -336,10 +371,13 @@ def find_complaint_correlations(db: Session, complaint: Complaint) -> list[Corre
                                 target_complaint_id=target_cid,
                                 target_ack_no=target_ack,
                                 target_district=None,
-                                shared_indicator=f"{si_name} & {oi_name} -> {si.ssl_fingerprint_sha256[:16]}...",
+                                source_indicator=si_name,
+                                shared_indicator=f"{oi_name} ({si.ssl_fingerprint_sha256[:16]}...)",
                                 indicator_type="Shared SSL Certificate",
                                 match_quality="approximate",
                                 match_reason="shared_ssl_certificate",
+                                match_label="Shared infrastructure",
+                                similarity_note="Indirect Infrastructure Lead",
                                 source_field="domain_intelligence",
                                 target_field="domain_intelligence",
                                 lead_note="Shared SSL certificate fingerprint — potential infrastructure relationship.",

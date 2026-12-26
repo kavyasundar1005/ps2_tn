@@ -36,11 +36,13 @@ def _setup_phase5(tmp_path: Path):
 
     db = TestingSession()
     r_off = Role(name="officer", description="Officer")
+    r_adm = Role(name="admin", description="Admin")
     r_view = Role(name="viewer", description="Viewer")
-    db.add_all([r_off, r_view])
+    db.add_all([r_off, r_adm, r_view])
     db.flush()
     db.add_all([
         User(email="officer5@test.local", password_hash=hash_password("off123"), full_name="Insp. Phase5", role_id=r_off.id),
+        User(email="admin5@test.local", password_hash=hash_password("adm123"), full_name="Admin Phase5", role_id=r_adm.id),
         User(email="viewer5@test.local", password_hash=hash_password("view123"), full_name="Viewer Phase5", role_id=r_view.id),
     ])
     db.commit()
@@ -66,6 +68,7 @@ def _login(client: TestClient, email: str, pw: str) -> dict[str, str]:
 def test_phase5_verification_notices_reports_and_monitoring(tmp_path: Path):
     client, SessionLocal, engine = _setup_phase5(tmp_path)
     officer_hdrs = _login(client, "officer5@test.local", "off123")
+    admin_hdrs = _login(client, "admin5@test.local", "adm123")
     viewer_hdrs = _login(client, "viewer5@test.local", "view123")
 
     csv_data = (
@@ -168,8 +171,9 @@ def test_phase5_verification_notices_reports_and_monitoring(tmp_path: Path):
     assert n2.status_code == 201
     assert n2.json()["version_number"] == 2
 
-    # Approve v2
-    app_res = client.post(f"/api/v1/notices/{n2.json()['id']}/approve", headers=officer_hdrs)
+    # Approve v2 (Officer blocked -> 403; Admin allowed -> 200)
+    assert client.post(f"/api/v1/notices/{n2.json()['id']}/approve", headers=officer_hdrs).status_code == 403
+    app_res = client.post(f"/api/v1/notices/{n2.json()['id']}/approve", headers=admin_hdrs)
     assert app_res.status_code == 200
     assert app_res.json()["status"] == "officer_approved"
 

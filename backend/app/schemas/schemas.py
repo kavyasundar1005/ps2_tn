@@ -40,6 +40,9 @@ class UploadBatchOut(BaseModel):
     duplicate_count: int
     processing_status: str
     error_details: List[Dict[str, Any]]
+    detected_headers: Optional[List[str]] = None
+    mapped_columns: Optional[Dict[str, str]] = None
+    extraction_counts: Dict[str, int] = {}
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -71,6 +74,7 @@ class LocalIntelRecordOut(BaseModel):
 
 class ExtractedIndicatorOut(BaseModel):
     id: str
+    link_id: str = ""
     indicator_type: str
     sub_type: str
     raw_value: str
@@ -78,6 +82,7 @@ class ExtractedIndicatorOut(BaseModel):
     source_field: str
     source_text_excerpt: str
     extraction_method: str
+    officer_status: str = "unreviewed"
     validation_status: str
     confidence: float
     local_intel_status: str
@@ -87,15 +92,31 @@ class ExtractedIndicatorOut(BaseModel):
     local_intel_observed_at: Optional[datetime] = None
 
 
+class ComplaintIndicatorPatch(BaseModel):
+    officer_status: Optional[str] = Field(
+        default=None, pattern="^(unreviewed|confirmed|incorrect|added_manually)$"
+    )
+    corrected_value: Optional[str] = Field(default=None, max_length=512)
+
+
+class ComplaintIndicatorCreate(BaseModel):
+    indicator_type: str = Field(min_length=2, max_length=48)
+    value: str = Field(min_length=2, max_length=512)
+    source_field: str = Field(default="officer_manual_entry", max_length=64)
+
+
 class CorrelatedComplaintOut(BaseModel):
-    link_kind: str  # "complaint" | "intelligence_record"
+    link_kind: str  # "complaint" | "intelligence_record" | "shared_infrastructure"
     target_complaint_id: Optional[str] = None
     target_ack_no: str
     target_district: Optional[str]
+    source_indicator: str = ""
     shared_indicator: str
     indicator_type: str
     match_quality: str  # "exact" | "approximate"
     match_reason: str
+    match_label: str = "Exact match"
+    similarity_note: Optional[str] = None
     source_field: str
     target_field: str
     intel_status: Optional[str] = None
@@ -136,6 +157,7 @@ class VerificationCreate(BaseModel):
     rejected_red_flags: List[str] = []
     evidence_references: List[str] = []
     remarks: str = Field(min_length=1, max_length=4000)
+    submit_to_admin: bool = False
 
 
 class ComplaintSummaryOut(BaseModel):
@@ -148,6 +170,16 @@ class ComplaintSummaryOut(BaseModel):
     amount_lost_inr: Optional[float]
     narrative_text: str
     processing_status: str
+    admin_review_status: Optional[str] = None
+    admin_comment: Optional[str] = None
+    admin_reviewed_by: Optional[str] = None
+    admin_reviewed_at: Optional[datetime] = None
+    primary_indicator: Optional[str] = None
+    looks_like_domain: Optional[str] = None
+    seen_before: bool = False
+    risk_level: Optional[str] = None
+    overall_score: Optional[float] = None
+    fraud_type: Optional[str] = None
     indicator_count: int
     correlation_count: int
     latest_verification: Optional[VerificationOut]
@@ -263,6 +295,8 @@ class RiskRuleConfigOut(BaseModel):
     overall_weights: Dict[str, float]
     thresholds: Dict[str, float]
     fraud_categories: List[Dict[str, str]]
+    warning_sign_points: Optional[Dict[str, float]] = None
+    payment_indicators: Optional[List[str]] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -274,6 +308,8 @@ class RiskRuleConfigUpdate(BaseModel):
     overall_weights: Dict[str, float]
     thresholds: Dict[str, float]
     fraud_categories: Optional[List[Dict[str, str]]] = None
+    warning_sign_points: Optional[Dict[str, float]] = None
+    payment_indicators: Optional[List[str]] = None
 
 
 class PaymentAssessmentOut(BaseModel):
@@ -317,9 +353,69 @@ class RiskAssessmentOut(BaseModel):
     llm_format: Optional[str]
     llm_summary: Optional[str]
     provenance_breakdown: Optional[Dict[str, Any]]
+    officer_flag_decisions: Optional[Dict[str, bool]] = None
     assessed_at: Optional[datetime]
 
     model_config = {"from_attributes": True}
+
+
+class RiskFlagDecisionsUpdate(BaseModel):
+    decisions: Dict[str, bool]
+
+
+class AdminDecisionRequest(BaseModel):
+    decision: str = Field(pattern="^(approve_release|send_back)$")
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
+
+class AuditLogOut(BaseModel):
+    id: str
+    actor_name: str
+    action: str
+    entity_type: str
+    entity_id: str
+    details: Dict[str, Any]
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class BlacklistSourceCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    source_type: str = Field(default="domain", pattern="^(domain|url|ip|payment)$")
+    api_url: Optional[str] = Field(default=None, max_length=512)
+    is_enabled: bool = True
+    requires_key: bool = False
+
+
+class BlacklistSourceOut(BaseModel):
+    id: str
+    name: str
+    source_type: str
+    api_url: Optional[str]
+    is_enabled: bool
+    requires_key: bool
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class UserCreateRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=6, max_length=128)
+    full_name: str = Field(min_length=2, max_length=255)
+    designation: Optional[str] = Field(default=None, max_length=120)
+    role: str = Field(default="officer", pattern="^(officer|admin|viewer)$")
+
+
+class UserListItemOut(BaseModel):
+    id: str
+    email: str
+    full_name: str
+    designation: Optional[str]
+    role: str
+    is_active: bool
+    created_at: datetime
 
 
 class OrchestrateResponseOut(BaseModel):
@@ -447,6 +543,7 @@ class ComplaintDetailOut(ComplaintSummaryOut):
     risk_assessment_history: List[RiskAssessmentOut] = []
     notices: List[Section79NoticeOut] = []
     monitoring_records: List[MonitoringRecordOut] = []
+    case_history: List[AuditLogOut] = []
 
 
 class DashboardSummaryOut(BaseModel):
@@ -456,3 +553,15 @@ class DashboardSummaryOut(BaseModel):
     verified_count: int
     total_upload_batches: int
     total_indicators_extracted: int
+    new_complaints_today: int = 0
+    websites_and_ids_found: int = 0
+    seen_before_count: int = 0
+    cases_to_check: int = 0
+    sent_back_by_admin: int = 0
+    waiting_for_admin: int = 0
+    website_changes: int = 0
+    open_cases_by_risk: Dict[str, int] = {}
+    today_by_type: List[Dict[str, Any]] = []
+    items_found_breakdown: Dict[str, int] = {}
+    repeated_across_complaints: List[Dict[str, Any]] = []
+    latest_alerts: List[MonitoringAlertOut] = []

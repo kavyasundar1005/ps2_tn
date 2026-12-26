@@ -17,7 +17,7 @@ interface AppStateContextValue {
   uploadBatches: BackendUploadBatch[];
   loading: boolean;
   backendError: string | null;
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string) => Promise<UserProfile>;
   logout: () => void;
   refreshAll: () => Promise<void>;
   uploadFile: (
@@ -37,6 +37,7 @@ interface AppStateContextValue {
       confirmed_red_flags?: string[];
       rejected_red_flags?: string[];
       remarks: string;
+      submit_to_admin?: boolean;
     }
   ) => Promise<void>;
   saveLocalIntelligence: (payload: {
@@ -112,10 +113,11 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({
     };
   }, []);
 
-  const login = async (email: string, password: string) => {
+  const login = async (email: string, password: string): Promise<UserProfile> => {
     const res = await apiClient.login(email, password);
     setCurrentUser(res.user);
     await refreshAll();
+    return res.user;
   };
 
   const logout = () => {
@@ -150,6 +152,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({
       confirmed_red_flags?: string[];
       rejected_red_flags?: string[];
       remarks: string;
+      submit_to_admin?: boolean;
     }
   ) => {
     await apiClient.verifyComplaint(complaintId, payload);

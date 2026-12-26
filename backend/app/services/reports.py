@@ -301,3 +301,65 @@ def generate_consolidated_report(
     db.commit()
     db.refresh(rep)
     return rep
+
+
+def build_linked_case_pdf_bytes(
+    db: Session,
+    complaint: Complaint,
+    actor_name: str,
+    indicator: Optional[str] = None,
+    match_type: Optional[str] = None,
+    evidence_note: Optional[str] = None,
+) -> bytes:
+    """Generate an on-demand PDF dossier for a linked complaint record."""
+    row = build_24_field_report_row(db, complaint)
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, 7, _safe_pdf_text(f"Linked Case Investigation Report - {complaint.ncrp_ack_no}"))
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, 5, _safe_pdf_text(f"Accessed by: {actor_name}"))
+    pdf.ln(3)
+
+    if indicator or match_type:
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(pdf.epw, 6, _safe_pdf_text("Correlation Context"))
+        pdf.set_font("Helvetica", "", 9)
+        if indicator:
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, 5, _safe_pdf_text(f"Matched Indicator: {indicator}"))
+        if match_type:
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, 5, _safe_pdf_text(f"Match Type: {match_type}"))
+        if evidence_note:
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw, 5, _safe_pdf_text(f"Correlation Evidence: {evidence_note}"))
+        pdf.ln(3)
+
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, 6, _safe_pdf_text("Complaint Details"))
+    pdf.set_font("Helvetica", "", 9)
+    for label, val in [
+        ("District", complaint.state_district or "Unavailable"),
+        ("Incident Date", complaint.complaint_date or "Unavailable"),
+        ("Reported Category", complaint.reported_category or "Unavailable"),
+        ("Narrative", complaint.narrative_text),
+    ]:
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(pdf.epw, 5, _safe_pdf_text(f"{label}: {val}"))
+    pdf.ln(3)
+
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(pdf.epw, 6, _safe_pdf_text("Consolidated 24-Field Summary"))
+    pdf.set_font("Helvetica", "", 9)
+    for col in REPORT_24_FIELDS:
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(pdf.epw, 5, _safe_pdf_text(f"{col}: {row[col]}"))
+
+    return bytes(pdf.output())

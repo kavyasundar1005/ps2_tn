@@ -240,6 +240,12 @@ def extract_indicators_layered(
             elif any(host == sd or host.endswith("." + sd) for sd in SOCIAL_DOMAIN_MAP):
                 matched_dom = next(sd for sd in SOCIAL_DOMAIN_MAP if host == sd or host.endswith("." + sd))
                 add_item("social_media", f"{SOCIAL_DOMAIN_MAP[matched_dom]} URL", url, url.lower(), field_name, refanged, m.start(), m.end(), "regex_pattern", 0.96)
+                # Extract Instagram handle independently of Instagram profile URL
+                if matched_dom == "instagram.com":
+                    ig_parts = [p for p in parsed.path.strip("/").split("/") if p]
+                    if ig_parts and ig_parts[0].lower() not in ("p", "reel", "reels", "stories", "explore", "accounts"):
+                        ig_handle = ig_parts[0].lstrip("@")
+                        add_item("social_media", "Instagram Handle", f"@{ig_handle}", f"instagram:@{ig_handle.lower()}", field_name, refanged, m.start(), m.end(), "regex_pattern", 0.95)
             elif host.startswith("pay.") or any(pd in host for pd in PAYMENT_DOMAIN_HINTS) or "/pay" in parsed.path.lower():
                 add_item("payment_link", "Payment Link", url, url.lower(), field_name, refanged, m.start(), m.end(), "regex_pattern", 0.94)
             else:

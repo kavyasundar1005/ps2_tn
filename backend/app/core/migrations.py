@@ -72,6 +72,16 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str, str]] = [
     ("2026_12_26_064_gr_title", "generated_reports", "title", "VARCHAR(255)"),
     ("2026_12_26_065_gr_count", "generated_reports", "complaint_count", "INTEGER DEFAULT 1 NOT NULL"),
     ("2026_12_26_066_gr_creator", "generated_reports", "created_by_name", "VARCHAR(255)"),
+    ("2026_12_26_067_ub_headers", "upload_batches", "detected_headers", "JSON"),
+    ("2026_12_26_068_ub_mapped", "upload_batches", "mapped_columns", "JSON"),
+    ("2026_12_26_069_cmp_admin_status", "complaints", "admin_review_status", "VARCHAR(32)"),
+    ("2026_12_26_070_cmp_admin_comment", "complaints", "admin_comment", "TEXT"),
+    ("2026_12_26_071_cmp_admin_by", "complaints", "admin_reviewed_by", "VARCHAR(255)"),
+    ("2026_12_26_072_cmp_admin_at", "complaints", "admin_reviewed_at", "TIMESTAMP"),
+    ("2026_12_26_073_ci_officer_status", "complaint_indicators", "officer_status", "VARCHAR(32) DEFAULT 'unreviewed' NOT NULL"),
+    ("2026_12_26_074_rc_warn_pts", "risk_rule_configs", "warning_sign_points", "JSON"),
+    ("2026_12_26_075_rc_pay_ind", "risk_rule_configs", "payment_indicators", "JSON"),
+    ("2026_12_26_076_ra_officer_flags", "risk_assessments", "officer_flag_decisions", "JSON"),
 ]
 
 

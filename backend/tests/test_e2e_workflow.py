@@ -41,16 +41,23 @@ def test_complete_end_to_end_investigation_workflow(tmp_path: Path):
 
     db = TestingSession()
     r_off = Role(name="officer", description="Officer")
-    db.add(r_off)
+    r_adm = Role(name="admin", description="Admin")
+    db.add_all([r_off, r_adm])
     db.flush()
-    db.add(
+    db.add_all([
         User(
             email="e2e@test.local",
             password_hash=hash_password("pass123"),
             full_name="Insp. E2E",
             role_id=r_off.id,
-        )
-    )
+        ),
+        User(
+            email="admin_e2e@test.local",
+            password_hash=hash_password("adm123"),
+            full_name="Admin E2E",
+            role_id=r_adm.id,
+        ),
+    ])
     db.commit()
     db.close()
 
@@ -67,11 +74,13 @@ def test_complete_end_to_end_investigation_workflow(tmp_path: Path):
     # Login
     tok = client.post("/api/v1/auth/login", json={"email": "e2e@test.local", "password": "pass123"}).json()["access_token"]
     hdrs = {"Authorization": f"Bearer {tok}"}
+    adm_tok = client.post("/api/v1/auth/login", json={"email": "admin_e2e@test.local", "password": "adm123"}).json()["access_token"]
+    adm_hdrs = {"Authorization": f"Bearer {adm_tok}"}
 
     # 1. Upload complaint -> 2. Extract indicators -> 3. Correlate complaints
     csv_data = (
         "Ack_Number,District,Amount_INR,Complaint_Details\n"
-        'NCRP-E2E-01,Chennai,75000,"Fake govt portal https://parivahan-e2e-safe.in/pay requested UPI e2e@ybl"\n'
+        'NCRP-E2E-01,Chennai,75000,"Fake govt portal https://parivahan-e2e-safe.in/pay requested UPI e2e@ybl and IG https://instagram.com/scam_desk_tn"\n'
         'NCRP-E2E-02,Madurai,25000,"Also paid UPI e2e@ybl on https://parivahan-e2e-safe.in/home"\n'
     ).encode("utf-8")
     up = client.post("/api/v1/uploads", headers=hdrs, files={"file": ("e2e.csv", csv_data, "text/csv")})
@@ -79,8 +88,23 @@ def test_complete_end_to_end_investigation_workflow(tmp_path: Path):
 
     complaints = client.get("/api/v1/complaints", headers=hdrs).json()
     c1 = next(c for c in complaints if c["ncrp_ack_no"] == "NCRP-E2E-01")
+    c2 = next(c for c in complaints if c["ncrp_ack_no"] == "NCRP-E2E-02")
     assert c1["indicator_count"] >= 3
     assert c1["correlation_count"] >= 1
+
+    # Verify independent Instagram handle extraction & linked-case PDF report
+    d1 = client.get(f"/api/v1/complaints/{c1['id']}", headers=hdrs).json()
+    sub_types = {i["sub_type"] for i in d1["indicators"]}
+    assert "Instagram URL" in sub_types
+    assert "Instagram Handle" in sub_types
+    match_labels = {c["match_label"] for c in d1["correlations"]}
+    assert "Repeated payment identifier" in match_labels
+    linked_pdf = client.get(
+        f"/api/v1/complaints/{c2['id']}/linked-case-report?indicator=e2e@ybl&match_type=Repeated+payment+identifier",
+        headers=hdrs,
+    )
+    assert linked_pdf.status_code == 200
+    assert linked_pdf.content.startswith(b"%PDF")
 
     # 4. Inspect website (safe fixture) & 5. Enrich domain (safe fixture)
     db = TestingSession()
@@ -154,8 +178,63 @@ def test_complete_end_to_end_investigation_workflow(tmp_path: Path):
         json={"recipient_type": "domain_registrar", "recipient_name": "NIXI", "target_indicators": ["parivahan-e2e-safe.in"]},
     )
     assert nd.status_code == 201
-    app_n = client.post(f"/api/v1/notices/{nd.json()['id']}/approve", headers=hdrs)
-    assert app_n.status_code == 200 and app_n.json()["status"] == "officer_approved"
+    # Officer cannot approve notice or make admin decision
+    assert client.post(f"/api/v1/notices/{nd.json()['id']}/approve", headers=hdrs).status_code == 403
+    assert client.post(
+        f"/api/v1/complaints/{c1['id']}/admin-decision",
+        headers=hdrs,
+        json={"decision": "approve_release"},
+    ).status_code == 403
+
+    # Step 1 & Step 5 redesign endpoints: indicator confirm/add, risk flag agreement, send-back & admin approval
+    first_link = d1["indicators"][0]["link_id"]
+    assert client.patch(
+        f"/api/v1/complaints/{c1['id']}/indicators/{first_link}",
+        headers=hdrs,
+        json={"officer_status": "confirmed"},
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/complaints/{c1['id']}/indicators",
+        headers=hdrs,
+        json={"indicator_type": "domain", "value": "manual-added-scam.in"},
+    ).status_code == 201
+    assert client.patch(
+        f"/api/v1/complaints/{c1['id']}/risk-flags",
+        headers=hdrs,
+        json={"decisions": {"Payment Signals": True}},
+    ).status_code == 200
+
+    # Send back requires comment
+    assert client.post(
+        f"/api/v1/complaints/{c1['id']}/admin-decision",
+        headers=adm_hdrs,
+        json={"decision": "send_back", "comment": ""},
+    ).status_code == 400
+    assert client.post(
+        f"/api/v1/complaints/{c1['id']}/admin-decision",
+        headers=adm_hdrs,
+        json={"decision": "send_back", "comment": "Please attach WHOIS screenshot."},
+    ).status_code == 200
+
+    # Approve and release notice via Admin
+    app_adm = client.post(
+        f"/api/v1/complaints/{c1['id']}/admin-decision",
+        headers=adm_hdrs,
+        json={"decision": "approve_release", "comment": "Verified and approved."},
+    )
+    assert app_adm.status_code == 200 and app_adm.json()["admin_review_status"] == "approved"
+
+    # Dashboard, Admin settings, and Watch list export
+    dash = client.get("/api/v1/dashboard", headers=hdrs)
+    assert dash.status_code == 200 and "open_cases_by_risk" in dash.json()
+    assert client.post(
+        "/api/v1/blacklist-sources",
+        headers=adm_hdrs,
+        json={"name": "CERT-In Feed", "source_type": "domain"},
+    ).status_code == 201
+    assert client.get("/api/v1/users", headers=adm_hdrs).status_code == 200
+    assert client.get("/api/v1/audit-logs", headers=adm_hdrs).status_code == 200
+    assert client.get("/api/v1/monitoring/export?fmt=csv", headers=hdrs).status_code == 200
 
     # 12. Generate 24-field report
     rep = client.post(
